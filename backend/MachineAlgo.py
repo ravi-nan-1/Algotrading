@@ -926,698 +926,620 @@ def score_to_label(score: float) -> str:
     return "VERY WEAK ❄️"
 
 
+import numpy as np
+import pandas as pd
+
+
 def super_trend(
     symbol: str,
     data: pd.DataFrame,
-    pivot_period: int = 10,
-    min_count: int = 1,
-    maxpp: int = 10,
-    maxbars: int = 200,
-    search: str = "Regular/Hidden",
-    showlast: bool = False,
-    dontconfirm: bool = False,
-    source: str = "Close",
-    start_time: dt.time = dt.time(9, 0),
-    stoch_oversold: float = 30.0,
-    stoch_lookback: int = 1,
-    min_pivot_atr_mult: float = 0.0,
-    cooldown_candles: int = 1,
-    require_bullish_pattern: bool = False,
-    pattern_check_offset: int = 1,
-    verbose: bool = True,
+    pivot_period: int = 3,
+    volume_period: int = 20,
+    min_volume_ratio: float = 1.20,
+    min_score: int = 5,
+    ema_period: int = 15,
+    max_ema_dist_atr: float = 2.5,
+    require_rising_ema: bool = True,
+    near_ema_atr: float = 1.5,
+    consol_lookback: int = 5,
+    consol_max_atr: float = 2.0,
+    ema5_period: int = 5,                 # NEW: fast EMA for red-candle base check
+    red_lookback: int = 10,               # NEW: how many candles back to look for the red candle
+    verbose: bool = True
 ) -> pd.DataFrame:
-    """
-    Multi-indicator bullish divergence engine with weighted divergence
-    strength scoring, plus an optional bullish-candlestick-pattern
-    confirmation checked just after each signal.
 
-    New output columns
-    ------------------
-    div_score            : float  [0-100]  weighted divergence strength score
-    div_score_label       : str    human-readable strength label
-    div_score_breakdown  : str    per-indicator score contribution (debug)
-    bullish_pattern       : str    comma-separated bullish candle pattern(s)
-                                   detected at the check candle (offset from
-                                   the signal bar controlled by
-                                   `pattern_check_offset`)
+    df = data.copy()
 
-    New parameters
-    --------------
-    require_bullish_pattern : bool
-        If True, a divergence signal is only confirmed (st_sig=1) when at
-        least one bullish candlestick pattern is found on the check candle.
-        If False (default), the pattern is still detected and recorded in
-        `bullish_pattern` / `reason`, but does not gate the signal.
-    pattern_check_offset : int
-        Bar offset (relative to the signal bar) at which the candle is
-        checked for a bullish pattern. 1 (default) = the candle immediately
-        AFTER the signal bar ("just after the signal"). 0 = the signal bar
-        itself.
+    # ==================================================
+    # 1. DATA PREPARATION
+    # ==================================================
 
-    Note: requires an 'Open' column in `data` (candlestick body patterns
-    need Open, High, Low, Close).
-    """
+    if df.empty:
+        raise ValueError(f"{symbol}: Empty candle data")
 
-    # ------------------------------------------------------------------
-    # Nested helpers
-    # ------------------------------------------------------------------
-    def _calculate_indicators(df):
-        close  = df['Close']
-        high   = df['High']
-        low    = df['Low']
-        volume = df['Volume']
+    if 'Datetime' in df.columns:
+        df['Datetime'] = pd.to_datetime(df['Datetime'])
+        df = df.set_index('Datetime')
 
-        df['rsi']  = ta.rsi(close, length=14)
+    df = df.sort_index()
+    df = df[~df.index.duplicated(keep='last')]
 
-        macd_df       = ta.macd(close, fast=12, slow=26, signal=9)
-        df['macd']    = macd_df.iloc[:, 0]
-        df['deltamacd'] = macd_df.iloc[:, 1]
+    required = ['Open', 'High', 'Low', 'Close', 'Volume']
 
-        df['moment'] = close.diff(10)
-        df['cci']    = ta.cci(high, low, close, length=10)
-        df['obv']    = ta.obv(close, volume)
+    missing = [c for c in required if c not in df.columns]
 
-        stoch_df  = ta.stoch(high, low, close, k=14, d=3, smooth_k=3)
-        df['stk'] = stoch_df.iloc[:, 0].rolling(3).mean()
+    if missing:
+        raise ValueError(f"Missing columns: {missing}")
 
-        vwma_fast    = (close * volume).rolling(12).sum() / volume.rolling(12).sum()
-        vwma_slow    = (close * volume).rolling(26).sum() / volume.rolling(26).sum()
-        df['vwmacd'] = vwma_fast - vwma_slow
+    for col in required:
+        df[col] = pd.to_numeric(df[col], errors='coerce')
 
-        hl   = (high - low).replace(0, np.nan)
-        cmfm = ((close - low) - (high - close)) / hl
-        cmfv = cmfm * volume
-        df['cmf'] = cmfv.rolling(21).sum() / volume.rolling(21).sum()
+    df = df.dropna(subset=['Open', 'High', 'Low', 'Close'])
 
-        df['mfi'] = ta.mfi(high, low, close, volume, length=14)
+    if len(df) < 20:
+        return _no_signal_result(df, verbose, symbol)
 
-        return df
+    if pivot_period < 1 or volume_period < 1:
+        raise ValueError("Periods must be positive")
 
-    def _pine_pivotlow(arr, i, prd):
-        if i < 2 * prd:
-            return None
-        center     = i - prd
-        window     = arr[i - 2 * prd: i + 1]
-        valid_window = window[~np.isnan(window)]
-        if len(valid_window) == 0:
-            return None
-        center_val = arr[center]
-        if np.isnan(center_val):
-            return None
-        if center_val == np.min(valid_window):
-            return center_val
-        return None
+    # Determine actual option type
+    if 'Option_Type' not in df.columns:
+        raise ValueError("Option_Type column is required")
 
-    def _nz(val, default=0.0):
-        if val is None or (isinstance(val, float) and np.isnan(val)):
-            return default
-        return val
+    option_types = (
+        df['Option_Type']
+        .dropna()
+        .astype(str)
+        .str.upper()
+        .unique()
+    )
 
-    def _get_back(arr, i, n):
-        idx = i - n
-        if idx < 0 or idx >= len(arr):
-            return np.nan
-        return arr[idx]
-
-    def _positive_divergence(i, src, close, prsc, pl_positions, pl_vals,
-                              prd, maxpp, maxbars, dontconfirm, cond):
-        """
-        Returns (divlen, slope_ratio) instead of just divlen.
-        slope_ratio captures how sharply the indicator diverges vs price.
-        """
-        divlen     = 0
-        slope_ratio = np.nan
-
-        src_0   = _get_back(src,   i, 0)
-        src_1   = _get_back(src,   i, 1)
-        close_0 = _get_back(close, i, 0)
-        close_1 = _get_back(close, i, 1)
-
-        gate = (
-            dontconfirm
-            or (not np.isnan(src_0)   and not np.isnan(src_1)   and src_0   > src_1)
-            or (not np.isnan(close_0) and not np.isnan(close_1) and close_0 > close_1)
-        )
-        if not gate:
-            return divlen, slope_ratio
-
-        startpoint = 0 if dontconfirm else 1
-        n_pivots   = len(pl_positions)
-
-        for x in range(maxpp):
-            if x >= n_pivots:
-                break
-            pl_pos = pl_positions[x]
-            pl_val = pl_vals[x]
-            if pl_pos == 0:
-                break
-
-            length = i - pl_pos + prd
-            if length > maxbars:
-                break
-            if length <= 5:
-                continue
-
-            src_sp   = _get_back(src,   i, startpoint)
-            src_len  = _get_back(src,   i, length)
-            prsc_sp  = _get_back(prsc,  i, startpoint)
-
-            if np.isnan(src_sp) or np.isnan(src_len) or np.isnan(prsc_sp):
-                continue
-
-            cond1_check = (cond == 1 and src_sp > src_len and prsc_sp < _nz(pl_val))
-            cond2_check = (cond == 2 and src_sp < src_len and prsc_sp > _nz(pl_val))
-            if not (cond1_check or cond2_check):
-                continue
-
-            close_sp  = _get_back(close, i, startpoint)
-            close_len = _get_back(close, i, length)
-            if np.isnan(close_sp):
-                continue
-
-            span = length - startpoint
-            if span == 0:
-                continue
-
-            slope1 = (src_sp   - src_len)          / span
-            slope2 = (close_sp - _nz(close_len))   / span
-
-            virtual_line1 = src_sp   - slope1
-            virtual_line2 = close_sp - slope2
-
-            arrived = True
-            for y in range(1 + startpoint, length):
-                src_y   = _get_back(src,   i, y)
-                close_y = _get_back(close, i, y)
-                if np.isnan(src_y):
-                    arrived = False
-                    break
-                if src_y < virtual_line1 or _nz(close_y) < virtual_line2:
-                    arrived = False
-                    break
-                virtual_line1 -= slope1
-                virtual_line2 -= slope2
-
-            if arrived:
-                divlen = length
-                # slope_ratio: |indicator slope| vs |price slope|
-                # (both normalised by their own span so units cancel)
-                try:
-                    norm_ind   = abs(slope1) / (abs(src_len)   + 1e-10)
-                    norm_price = abs(slope2) / (abs(_nz(close_len)) + 1e-10)
-                    slope_ratio = norm_ind / (norm_price + 1e-10)
-                except Exception:
-                    slope_ratio = np.nan
-                break
-
-        return divlen, slope_ratio
-
-    # ------------------------------------------------------------------
-    # Score a single divergence hit for one indicator
-    # ------------------------------------------------------------------
-    def _score_one_indicator(name: str, ind_value: float,
-                              div_type: str,            # "regular" | "hidden"
-                              slope_ratio: float) -> float:
-        """
-        Returns a raw score [0-100] for a single indicator divergence hit.
-
-        Formula
-        -------
-        raw = base_weight
-              × type_multiplier
-              × extreme_bonus
-              × slope_bonus
-        scaled to [0-100].
-        """
-        base       = INDICATOR_WEIGHTS.get(name, 0.65)
-        type_mult  = (REGULAR_DIV_MULTIPLIER
-                      if div_type == "regular"
-                      else HIDDEN_DIV_MULTIPLIER)
-        ext_bonus  = compute_indicator_extreme_bonus(name, ind_value)
-        slp_bonus  = compute_slope_bonus(slope_ratio)
-
-        raw = base * type_mult * ext_bonus * slp_bonus
-        # Cap individual score at 100
-        return min(raw * 100, 100.0)
-
-    # ------------------------------------------------------------------
-    # Combine per-indicator scores into one final score [0-100]
-    # ------------------------------------------------------------------
-    def _combine_scores(score_dict: dict) -> float:
-        """
-        Weighted average of individual scores, then apply a
-        'multi-indicator bonus' that rewards agreement.
-
-        multi_bonus = 1 + 0.05 * (n_indicators - 1)   [max +35%]
-        """
-        if not score_dict:
-            return 0.0
-
-        scores = list(score_dict.values())
-        n      = len(scores)
-
-        # Weighted average (each score is already weighted by indicator quality)
-        avg = sum(scores) / n
-
-        # Multi-indicator agreement bonus (more indicators = more confident)
-        multi_bonus = 1.0 + 0.05 * (n - 1)
-        multi_bonus = min(multi_bonus, 1.35)   # cap bonus at +35 %
-
-        final = avg * multi_bonus
-        return min(final, 100.0)
-
-    # ------------------------------------------------------------------
-    # Bullish candlestick pattern detectors
-    # ------------------------------------------------------------------
-    def _is_bullish_engulfing(o, h, l, c, i):
-        if i < 1:
-            return False
-        po, pc = o[i - 1], c[i - 1]
-        co, cc = o[i], c[i]
-        if any(np.isnan(x) for x in (po, pc, co, cc)):
-            return False
-        prev_bearish = pc < po
-        curr_bullish = cc > co
-        engulfs = co <= pc and cc >= po
-        return prev_bearish and curr_bullish and engulfs
-
-    def _is_hammer(o, h, l, c, i, body_ratio=0.35, wick_ratio=2.0):
-        oo, hh, ll, cc = o[i], h[i], l[i], c[i]
-        if any(np.isnan(x) for x in (oo, hh, ll, cc)):
-            return False
-        body = abs(cc - oo)
-        rng  = hh - ll
-        if rng <= 0:
-            return False
-        lower_wick = min(oo, cc) - ll
-        upper_wick = hh - max(oo, cc)
-        return (
-            body <= body_ratio * rng
-            and lower_wick >= wick_ratio * body
-            and upper_wick <= body
-        )
-
-    def _is_inverted_hammer(o, h, l, c, i, body_ratio=0.35, wick_ratio=2.0):
-        oo, hh, ll, cc = o[i], h[i], l[i], c[i]
-        if any(np.isnan(x) for x in (oo, hh, ll, cc)):
-            return False
-        body = abs(cc - oo)
-        rng  = hh - ll
-        if rng <= 0:
-            return False
-        upper_wick = hh - max(oo, cc)
-        lower_wick = min(oo, cc) - ll
-        return (
-            body <= body_ratio * rng
-            and upper_wick >= wick_ratio * body
-            and lower_wick <= body
-        )
-
-    def _is_piercing_line(o, h, l, c, i):
-        if i < 1:
-            return False
-        po, pc = o[i - 1], c[i - 1]
-        oo, cc = o[i], c[i]
-        if any(np.isnan(x) for x in (po, pc, oo, cc)):
-            return False
-        prev_bearish     = pc < po
-        curr_bullish     = cc > oo
-        midpoint         = (po + pc) / 2.0
-        opens_below      = oo < pc
-        closes_above_mid = midpoint < cc < po
-        return prev_bearish and curr_bullish and opens_below and closes_above_mid
-
-    def _is_morning_star(o, h, l, c, i, doji_ratio=0.3):
-        if i < 2:
-            return False
-        o1, c1 = o[i - 2], c[i - 2]
-        o2, c2 = o[i - 1], c[i - 1]
-        o3, c3 = o[i], c[i]
-        if any(np.isnan(x) for x in (o1, c1, o2, c2, o3, c3)):
-            return False
-        first_bearish     = c1 < o1
-        body1             = abs(c1 - o1)
-        body2             = abs(c2 - o2)
-        small_star        = body1 > 0 and body2 <= doji_ratio * body1
-        gap_down          = max(o2, c2) < c1
-        third_bullish     = c3 > o3
-        closes_into_first = c3 > (o1 + c1) / 2.0
-        return (
-            first_bearish
-            and small_star
-            and gap_down
-            and third_bullish
-            and closes_into_first
-        )
-
-    def _is_three_white_soldiers(o, h, l, c, i):
-        if i < 2:
-            return False
-        for k in (i - 2, i - 1, i):
-            if np.isnan(o[k]) or np.isnan(c[k]):
-                return False
-            if c[k] <= o[k]:
-                return False
-        cond1 = o[i - 1] > o[i - 2] and o[i - 1] < c[i - 2]
-        cond2 = o[i]     > o[i - 1] and o[i]     < c[i - 1]
-        cond3 = c[i - 1] > c[i - 2]
-        cond4 = c[i]     > c[i - 1]
-        return cond1 and cond2 and cond3 and cond4
-
-    def _is_bullish_harami(o, h, l, c, i):
-        if i < 1:
-            return False
-        po, pc = o[i - 1], c[i - 1]
-        oo, cc = o[i], c[i]
-        if any(np.isnan(x) for x in (po, pc, oo, cc)):
-            return False
-        prev_bearish = pc < po
-        curr_bullish = cc > oo
-        contained    = oo > pc and cc < po
-        return prev_bearish and curr_bullish and contained
-
-    def _detect_bullish_patterns(o, h, l, c, i):
-        """Return list of bullish candlestick pattern names matched at bar i."""
-        hits = []
-        if _is_bullish_engulfing(o, h, l, c, i):
-            hits.append("BullishEngulfing")
-        if _is_hammer(o, h, l, c, i):
-            hits.append("Hammer")
-        if _is_inverted_hammer(o, h, l, c, i):
-            hits.append("InvertedHammer")
-        if _is_piercing_line(o, h, l, c, i):
-            hits.append("PiercingLine")
-        if _is_morning_star(o, h, l, c, i):
-            hits.append("MorningStar")
-        if _is_three_white_soldiers(o, h, l, c, i):
-            hits.append("ThreeWhiteSoldiers")
-        if _is_bullish_harami(o, h, l, c, i):
-            hits.append("BullishHarami")
-        return hits
-
-    # ======================================================================
-    # Main body
-    # ======================================================================
-    if 'Datetime' in data.columns:
-        data = data.set_index('Datetime')
-    if not isinstance(data.index, pd.DatetimeIndex):
-        data.index = pd.to_datetime(data.index)
-    if data.index.tz is not None:
-        if verbose:
-            print(f"⚠️  Datetime index is tz-aware ({data.index.tz}) -- stripping tz.")
-        data.index = data.index.tz_localize(None)
-    data.index.name = 'Datetime'
-
-    data = data.copy()
-    data = data[~data.index.duplicated(keep='last')].sort_index()
-    n    = len(data)
-
-    if 'Open' not in data.columns:
+    if len(option_types) != 1 or option_types[0] not in ('CE', 'PE'):
         raise ValueError(
-            "super_trend: data must include an 'Open' column to evaluate "
-            "bullish candlestick patterns."
+            f"Invalid or mixed Option_Type for {symbol}: {option_types}"
         )
 
-    if verbose:
-        print("=" * 100)
-        print(f"🚀 MULTI-INDICATOR BULLISH DIVERGENCE ENGINE → {symbol} | Data Points: {n}")
-        print("=" * 100)
+    option_type = option_types[0]
 
-    # New output columns
-    data['st_sig']              = 0
-    data['agree_count']         = 0
-    data['divergence_indicators'] = ''
-    data['reason']              = ''
-    data['div_score']           = np.nan
-    data['div_score_label']     = ''
-    data['div_score_breakdown'] = ''
-    data['bullish_pattern']     = ''
+    open_ = df['Open']                    # NEW
+    close = df['Close']
+    high = df['High']
+    low = df['Low']
+    volume = df['Volume'].clip(lower=0)
 
-    data = _calculate_indicators(data)
+    # ==================================================
+    # 2. RSI - WILDER
+    # ==================================================
 
-    close = data['Close'].values.astype(float)
-    low   = data['Low'].values.astype(float)
+    delta = close.diff()
 
-    # OHLC arrays for candlestick pattern detection
-    open_arr  = data['Open'].values.astype(float)
-    high_arr  = data['High'].values.astype(float)
-    low_arr   = data['Low'].values.astype(float)
-    close_arr = data['Close'].values.astype(float)
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
 
-    _hl = data['High'] - data['Low']
-    _hc = (data['High'] - data['Close'].shift()).abs()
-    _lc = (data['Low']  - data['Close'].shift()).abs()
-    atr_arr = pd.concat([_hl, _hc, _lc], axis=1).max(axis=1).rolling(14).mean().values
+    avg_gain = gain.ewm(
+        alpha=1 / 14,
+        adjust=False,
+        min_periods=14
+    ).mean()
 
-    def _pivot_is_significant(i, val):
-        if min_pivot_atr_mult <= 0:
-            return True
-        atr_now = atr_arr[i] if i < len(atr_arr) else np.nan
-        if np.isnan(atr_now) or atr_now == 0:
-            return True
-        lookback_start = max(0, i - maxbars)
-        if i <= lookback_start:
-            return True
-        recent_high = np.nanmax(close[lookback_start:i + 1])
-        amplitude   = recent_high - val
-        return amplitude >= (atr_now * min_pivot_atr_mult)
+    avg_loss = loss.ewm(
+        alpha=1 / 14,
+        adjust=False,
+        min_periods=14
+    ).mean()
 
-    pl_source = close if source == "Close" else low
-    prsc_pos  = close if source == "Close" else low
+    rs = avg_gain / avg_loss.replace(0, np.nan)
 
-    ind_list = [
-        ("MACD",   data['macd'].values.astype(float)),
-        ("Hist",   data['deltamacd'].values.astype(float)),
-        ("RSI",    data['rsi'].values.astype(float)),
-        ("Stoch",  data['stk'].values.astype(float)),
-        ("CCI",    data['cci'].values.astype(float)),
-        ("MOM",    data['moment'].values.astype(float)),
-        ("OBV",    data['obv'].values.astype(float)),
-        ("VWMACD", data['vwmacd'].values.astype(float)),
-        ("CMF",    data['cmf'].values.astype(float)),
-        ("MFI",    data['mfi'].values.astype(float)),
-    ]
+    rsi = 100 - (100 / (1 + rs))
 
-    do_regular = search in ("Regular", "Regular/Hidden")
-    do_hidden  = search in ("Hidden",  "Regular/Hidden")
+    rsi = rsi.mask(
+        (avg_loss == 0) & (avg_gain > 0), 100
+    )
 
-    MAXARR       = 20
-    pl_positions = deque([0]   * MAXARR, maxlen=MAXARR)
-    pl_vals      = deque([0.0] * MAXARR, maxlen=MAXARR)
+    rsi = rsi.mask(
+        (avg_gain == 0) & (avg_loss > 0), 0
+    )
 
-    remove_last_pos_divs = False
-    pos_label_history    = []
+    rsi = rsi.mask(
+        (avg_gain == 0) & (avg_loss == 0), 50
+    )
 
-    for i in range(n):
-        pl = _pine_pivotlow(pl_source, i, pivot_period)
+    df['rsi'] = rsi
 
-        if pl is not None:
-            if _pivot_is_significant(i, pl):
-                pl_positions.appendleft(i)
-                pl_vals.appendleft(pl)
-            remove_last_pos_divs = False
+    # ==================================================
+    # 3. VOLUME CONFIRMATION
+    # ==================================================
 
-        if i < 2 * pivot_period:
+    avg_volume = volume.rolling(
+        volume_period,
+        min_periods=volume_period
+    ).mean()
+
+    volume_ratio = volume / avg_volume.replace(0, np.nan)
+
+    volume_ok = volume_ratio >= min_volume_ratio
+
+    df['avg_volume'] = avg_volume
+    df['volume_ratio'] = volume_ratio
+
+    # ==================================================
+    # 4. ATR - ANTI CHASING FILTER
+    # ==================================================
+
+    previous_close = close.shift(1)
+
+    tr = pd.concat(
+        [
+            high - low,
+            (high - previous_close).abs(),
+            (low - previous_close).abs()
+        ],
+        axis=1
+    ).max(axis=1)
+
+    atr = tr.ewm(
+        alpha=1 / 14,
+        adjust=False,
+        min_periods=14
+    ).mean()
+
+    df['atr'] = atr
+
+    # Use previous ATR to avoid allowing a huge current
+    # candle to inflate its own acceptable range.
+    previous_atr = atr.shift(1)
+
+    candle_range = high - low
+    candle_body = close - df['Open']
+
+    candle_position = (
+        (close - low) /
+        candle_range.replace(0, np.nan)
+    )
+
+    body_strength = (
+        candle_body.abs() /
+        candle_range.replace(0, np.nan)
+    )
+
+    # ==================================================
+    # 4B. EMA 15 TREND FILTER
+    # ==================================================
+
+    ema15 = close.ewm(
+        span=ema_period,
+        adjust=False,
+        min_periods=ema_period
+    ).mean()
+
+    ema_slope = ema15.diff()
+
+    # How far the close is above EMA, in ATR units
+    ema_dist_atr = (
+        (close - ema15) /
+        previous_atr.replace(0, np.nan)
+    )
+
+    # Fresh reclaim: closed above EMA now, at/below EMA on previous bar
+    ema_cross_up = (
+        (close > ema15)
+        & (close.shift(1) <= ema15.shift(1))
+    )
+
+    df['ema15'] = ema15
+    df['ema_dist_atr'] = ema_dist_atr
+    df['ema_cross_up'] = ema_cross_up
+
+    # ==================================================
+    # 4C. EMA 5  (NEW)
+    # Used to find the red candle that opened AND closed
+    # below EMA5 (the base from which a rally may start).
+    # ==================================================
+
+    ema5 = close.ewm(
+        span=ema5_period,
+        adjust=False,
+        min_periods=ema5_period
+    ).mean()
+
+    df['ema5'] = ema5
+
+    # ==================================================
+    # 5. PRICE BREAKOUT
+    # ==================================================
+
+    bullish_break = close > high.shift(1)
+
+    # ==================================================
+    # 5B. CONSOLIDATION CHECK
+    # ==================================================
+
+    consol_high = high.shift(1).rolling(
+        consol_lookback,
+        min_periods=consol_lookback
+    ).max()
+
+    consol_low = low.shift(1).rolling(
+        consol_lookback,
+        min_periods=consol_lookback
+    ).min()
+
+    consol_range = consol_high - consol_low
+
+    is_consolidating = (
+        consol_range <= consol_max_atr * previous_atr
+    )
+
+    df['consol_high'] = consol_high
+    df['is_consolidating'] = is_consolidating
+
+    # ==================================================
+    # 6. OUTPUT COLUMNS
+    # ==================================================
+
+    df['st_sig'] = 0
+    df['signal'] = ''
+    df['reason'] = ''
+    df['signal_score'] = 0
+    df['bullish_div'] = False
+    df['bearish_div'] = False
+
+    # ==================================================
+    # 7. CONFIRMED PIVOTS
+    # ==================================================
+
+    pivot_lows = []
+    pivot_highs = []
+
+    # No signal before all core indicators are ready.
+    start = max(
+        15,
+        volume_period - 1,
+        ema_period,
+        ema5_period,                      # NEW
+        2 * pivot_period
+    )
+
+    for i in range(start, len(df)):
+
+        center = i - pivot_period
+
+        if center < pivot_period:
             continue
 
-        pos_reg      = 0
-        pos_hid      = 0
-        active_names = []
-        # score_dict: name -> individual score
-        score_dict   = {}
+        left = center - pivot_period
+        right = center + pivot_period + 1
 
-        for name, indicator in ind_list:
-            reg_hit, reg_slope = 0, np.nan
-            hid_hit, hid_slope = 0, np.nan
+        low_window = low.iloc[left:right]
+        high_window = high.iloc[left:right]
 
-            if do_regular:
-                reg_hit, reg_slope = _positive_divergence(
-                    i, indicator, close, prsc_pos,
-                    pl_positions, pl_vals,
-                    pivot_period, maxpp, maxbars, dontconfirm, cond=1
-                )
-            if do_hidden:
-                hid_hit, hid_slope = _positive_divergence(
-                    i, indicator, close, prsc_pos,
-                    pl_positions, pl_vals,
-                    pivot_period, maxpp, maxbars, dontconfirm, cond=2
-                )
+        center_rsi = rsi.iloc[center]
 
-            ind_val = indicator[i] if i < len(indicator) else np.nan
+        if pd.notna(center_rsi):
 
-            if reg_hit:
-                pos_reg += 1
-                active_names.append(name)
-                ind_score = _score_one_indicator(name, ind_val, "regular", reg_slope)
-                # Take max if both regular+hidden fire for same indicator
-                score_dict[name] = max(score_dict.get(name, 0.0), ind_score)
+            # Only unique confirmed pivot extremes
+            if (
+                low.iloc[center] == low_window.min()
+                and low_window.idxmin() == df.index[center]
+            ):
 
-            if hid_hit:
-                pos_hid += 1
-                if name not in active_names:
-                    active_names.append(name)
-                ind_score = _score_one_indicator(name, ind_val, "hidden", hid_slope)
-                score_dict[name] = max(score_dict.get(name, 0.0), ind_score)
+                pivot_lows.append({
+                    'price': low.iloc[center],
+                    'rsi': center_rsi,
+                    'bar': center
+                })
 
-        total    = pos_reg + pos_hid
-        obv_solo = (total == 1 and active_names == ["OBV"])
+            if (
+                high.iloc[center] == high_window.max()
+                and high_window.idxmax() == df.index[center]
+            ):
 
-        if total < min_count and not obv_solo:
-            continue
+                pivot_highs.append({
+                    'price': high.iloc[center],
+                    'rsi': center_rsi,
+                    'bar': center
+                })
 
-        # Compute combined divergence score
-        combined_score = _combine_scores(score_dict)
+        pivot_lows = pivot_lows[-5:]
+        pivot_highs = pivot_highs[-5:]
 
-        # Build per-indicator breakdown string for debugging
-        breakdown_parts = [
-            f"{nm}={sc:.1f}" for nm, sc in sorted(
-                score_dict.items(), key=lambda x: -x[1]
+        # ==================================================
+        # 8. BULLISH DIVERGENCE
+        # ==================================================
+
+        bullish_div = False
+
+        if len(pivot_lows) >= 2:
+
+            p1 = pivot_lows[-2]
+            p2 = pivot_lows[-1]
+
+            bullish_div = (
+                p2['price'] < p1['price']
+                and p2['rsi'] > p1['rsi']
+                and p2['bar'] > p1['bar']
+                and i - p2['bar'] <= 20
             )
-        ]
-        breakdown_str = " | ".join(breakdown_parts)
 
-        if showlast:
-            pos_label_history.clear()
+        # ==================================================
+        # 9. BEARISH DIVERGENCE
+        # ==================================================
+
+        bearish_div = False
+
+        if len(pivot_highs) >= 2:
+
+            p1 = pivot_highs[-2]
+            p2 = pivot_highs[-1]
+
+            bearish_div = (
+                p2['price'] > p1['price']
+                and p2['rsi'] < p1['rsi']
+                and p2['bar'] > p1['bar']
+                and i - p2['bar'] <= 20
+            )
+
+        df.iat[
+            i, df.columns.get_loc('bullish_div')
+        ] = bullish_div
+
+        df.iat[
+            i, df.columns.get_loc('bearish_div')
+        ] = bearish_div
+
+        # ==================================================
+        # 10. MOMENTUM CONFIRMATION
+        # ==================================================
+
+        current_rsi = rsi.iloc[i]
+        previous_rsi = rsi.iloc[i - 1]
+
+        momentum_ok = (
+            pd.notna(current_rsi)
+            and pd.notna(previous_rsi)
+            and 52 <= current_rsi <= 78
+            and current_rsi > previous_rsi
+        )
+
+        # ==================================================
+        # 11. VOLUME CONFIRMATION
+        # ==================================================
+
+        vol_ok = bool(volume_ok.iloc[i])
+
+        # ==================================================
+        # 12. STRONG BUYING CANDLE
+        # ==================================================
+
+        strong_candle = (
+            candle_body.iloc[i] > 0
+            and candle_position.iloc[i] >= 0.70
+            and body_strength.iloc[i] >= 0.45
+        )
+
+        # ==================================================
+        # 13. AVOID CHASING BIG SPIKES
+        # ==================================================
+
+        atr_value = previous_atr.iloc[i]
+
+        not_chasing = (
+            pd.notna(atr_value)
+            and atr_value > 0
+            and candle_range.iloc[i] <= 2.0 * atr_value
+        )
+
+        # ==================================================
+        # 13B. EMA 15 CONFIRMATION
+        # ==================================================
+
+        ema_value = ema15.iloc[i]
+
+        ema_ok = (
+            pd.notna(ema_value)
+            and close.iloc[i] > ema_value
+            and (
+                not require_rising_ema
+                or ema_slope.iloc[i] > 0
+            )
+            and pd.notna(ema_dist_atr.iloc[i])
+            and ema_dist_atr.iloc[i] <= max_ema_dist_atr
+        )
+
+        # ==================================================
+        # 14. SIGNAL SCORE
+        # ==================================================
+
+        score = 0
+        reasons = []
+
+        # Breakout is mandatory
+        if bool(bullish_break.iloc[i]):
+            score += 2
+            reasons.append('PRICE_BREAKOUT')
         else:
-            if remove_last_pos_divs and pos_label_history:
-                pos_label_history.pop()
-
-        pos_label_history.append({
-            'bar':          i,
-            'agree_count':  total,
-            'indicators':   ', '.join(active_names),
-            'obv_solo':     obv_solo,
-            'div_score':    combined_score,
-            'score_breakdown': breakdown_str,
-        })
-        remove_last_pos_divs = True
-
-    if verbose:
-        print(f"🔎 Bullish divergence labels found: {len(pos_label_history)}")
-
-    # ------------------------------------------------------------------
-    # Apply gates and write final signals
-    # ------------------------------------------------------------------
-    last_signal_idx = -(10 ** 9)
-    fired           = 0
-    skip_time       = 0
-    skip_stoch      = 0
-    skip_cooldown   = 0
-    skip_pattern    = 0
-
-    stk_arr = data['stk'].values.astype(float)
-
-    for label in pos_label_history:
-        i      = label['bar']
-        ts     = data.index[i]
-        tm_now = ts.time()
-
-        if tm_now < start_time:
-            skip_time += 1
-            if verbose:
-                print(f"[DIVERGENCE] {ts} skipped "
-                      f"(before {start_time.strftime('%H:%M')} cutoff)")
             continue
 
-        win_start    = max(0, i - stoch_lookback + 1)
-        stoch_window = stk_arr[win_start:i + 1]
-        stoch_known  = np.any(~np.isnan(stoch_window))
-        stoch_hit    = stoch_known and np.nanmin(stoch_window) <= stoch_oversold
-        stoch_now    = stk_arr[i]
+        # If the last few candles were consolidating, the close must
+        # also be above the consolidation high. Otherwise not checked.
+        if bool(is_consolidating.iloc[i]):
+            if bool(close.iloc[i] > consol_high.iloc[i]):
+                score += 1
+                reasons.append('CONSOLIDATION_BREAK')
+            else:
+                continue
 
-        if not stoch_hit:
-            skip_stoch += 1
-            if verbose:
-                stoch_str = f"{stoch_now:.1f}" if not np.isnan(stoch_now) else "n/a"
-                print(f"[DIVERGENCE] {ts} skipped "
-                      f"(Stoch %K={stoch_str}, no oversold "
-                      f"<= {stoch_oversold} in last {stoch_lookback} bar(s))")
+        # EMA15 is mandatory (gate), extra points for quality
+        if ema_ok:
+            reasons.append('ABOVE_EMA15')
+
+            # Fresh reclaim of EMA15 = early entry
+            if bool(ema_cross_up.iloc[i]):
+                score += 1
+                reasons.append('EMA15_RECLAIM')
+
+            # Still close to EMA15 = not extended
+            if ema_dist_atr.iloc[i] <= near_ema_atr:
+                score += 1
+                reasons.append('EMA15_NEAR')
+        else:
             continue
 
-        if (i - last_signal_idx) < cooldown_candles:
-            skip_cooldown += 1
-            if verbose:
-                print(f"[DIVERGENCE] {ts} skipped (cooldown)")
-            continue
+        if momentum_ok:
+            score += 1
+            reasons.append('RSI_MOMENTUM')
 
-        # ------------------------------------------------------------
-        # Bullish candlestick pattern check — evaluated on the candle
-        # `pattern_check_offset` bars AFTER the signal bar (default: the
-        # very next candle, i.e. "just after the signal").
-        # ------------------------------------------------------------
-        pattern_idx  = i + pattern_check_offset
-        pattern_hits = []
-        if 0 <= pattern_idx < n:
-            pattern_hits = _detect_bullish_patterns(
-                open_arr, high_arr, low_arr, close_arr, pattern_idx
-            )
-        pattern_str = ", ".join(pattern_hits)
+            # RSI rising fast
+            if current_rsi - previous_rsi >= 3:
+                score += 1
+                reasons.append('RSI_ACCELERATING')
 
-        if require_bullish_pattern and not pattern_hits:
-            skip_pattern += 1
-            if verbose:
-                print(f"[DIVERGENCE] {ts} skipped "
-                      f"(no bullish candle pattern at offset "
-                      f"+{pattern_check_offset})")
-            continue
+        if vol_ok:
+            score += 1
+            reasons.append('VOLUME_SURGE')
 
-        score       = label['div_score']
-        score_label = score_to_label(score)
+            # Heavy volume
+            if volume_ratio.iloc[i] >= 2.0:
+                score += 1
+                reasons.append('VOLUME_STRONG')
 
-        data.loc[data.index[i], 'st_sig']              = 1
-        data.loc[data.index[i], 'agree_count']         = label['agree_count']
-        data.loc[data.index[i], 'divergence_indicators'] = label['indicators']
-        data.loc[data.index[i], 'div_score']           = round(score, 2)
-        data.loc[data.index[i], 'div_score_label']     = score_label
-        data.loc[data.index[i], 'div_score_breakdown'] = label['score_breakdown']
-        data.loc[data.index[i], 'bullish_pattern']     = pattern_str
-        data.loc[data.index[i], 'reason'] = (
-            f"MULTI_INDICATOR_BULLISH_DIVERGENCE | agree={label['agree_count']} "
-            f"| indicators=({label['indicators']}) | stoch_k={stoch_now:.1f} "
-            f"| div_score={score:.1f} ({score_label})"
-            f"{' | OBV_SOLO' if label['obv_solo'] else ''}"
-            f"{' | PATTERN=' + pattern_str if pattern_str else ''}"
-        )[:250]
+        if strong_candle:
+            score += 1
+            reasons.append('STRONG_CANDLE')
 
-        last_signal_idx = i
-        fired          += 1
+            # Closed near the high with a big body
+            if (
+                candle_position.iloc[i] >= 0.85
+                and body_strength.iloc[i] >= 0.65
+            ):
+                score += 1
+                reasons.append('CLOSE_NEAR_HIGH')
 
-        if verbose:
-            print(
-                f"[DIVERGENCE] {ts} >>> st_sig=1 | agree={label['agree_count']} "
-                f"| indicators=({label['indicators']}) | stoch_k={stoch_now:.1f}\n"
-                f"             📊 DIV SCORE: {score:.1f}/100 → {score_label}\n"
-                f"             📋 BREAKDOWN: {label['score_breakdown']}\n"
-                f"             🕯️  PATTERN (+{pattern_check_offset} bar): "
-                f"{pattern_str if pattern_str else 'none'}"
-            )
+        if bullish_div:
+            score += 2
+            reasons.append('BULLISH_DIVERGENCE')
 
-    if verbose:
-        print(f"\n📊 SIGNALS FIRED: {fired} / {len(pos_label_history)} candidate labels")
-        print(f"    ↳ blocked by time cutoff : {skip_time}")
-        print(f"    ↳ blocked by stoch gate  : {skip_stoch}")
-        print(f"    ↳ blocked by cooldown    : {skip_cooldown}")
-        print(f"    ↳ blocked by pattern gate: {skip_pattern}\n")
+        df.iat[
+            i, df.columns.get_loc('signal_score')
+        ] = score
 
-        if fired:
-            fired_rows = data[data['st_sig'] == 1]
-            print(f"{'DateTime':<26} {'Close':<10} {'Score':<8} {'Label':<20} "
-                  f"{'Agree':<7} {'Pattern':<22} {'Indicators'}")
-            print("-" * 130)
-            for ts, row in fired_rows.tail(25).iterrows():
-                print(
-                    f"{str(ts):<26} {row['Close']:<10.2f} "
-                    f"{row['div_score']:<8.1f} {row['div_score_label']:<20} "
-                    f"{row['agree_count']:<7} {row['bullish_pattern']:<22} "
-                    f"{row['divergence_indicators']}"
+        # ==================================================
+        # 14B. RED CANDLE BELOW EMA5 -> RALLY CHECK  (NEW)
+        # Runs only when the trade is otherwise confirmed.
+        # Look back from the previous candle to find the most
+        # recent RED candle whose OPEN and CLOSE are both below
+        # EMA5. That candle is the base of the rally.
+        #   - the candle right after it must be green (rally began)
+        #   - the current close must be above the red candle's close
+        #     (price has risen from that position)
+        # If no such red candle exists, or price has not risen
+        # from it, the trade is stopped.
+        # ==================================================
+
+        rally_ok = False
+
+        if (
+            score >= min_score
+            and momentum_ok
+            and vol_ok
+            and strong_candle
+            and not_chasing
+            and ema_ok
+        ):
+
+            lowest_k = max(i - red_lookback, 0)
+
+            for k in range(i - 1, lowest_k - 1, -1):
+
+                ema5_k = ema5.iloc[k]
+
+                red_below_ema5 = (
+                    pd.notna(ema5_k)
+                    and close.iloc[k] < open_.iloc[k]       # red candle
+                    and open_.iloc[k] < ema5_k              # opened below EMA5
+                    and close.iloc[k] < ema5_k              # closed below EMA5
                 )
-            print(f"\n💎 AVG AGREE COUNT : {fired_rows['agree_count'].mean():.2f}")
-            print(f"💎 AVG DIV SCORE   : {fired_rows['div_score'].mean():.2f} / 100")
-            print(f"💎 MAX DIV SCORE   : {fired_rows['div_score'].max():.2f} / 100")
-            print(f"💎 SIGNALS W/ PATTERN: "
-                  f"{(fired_rows['bullish_pattern'] != '').sum()} / {fired}")
 
-    return data
+                if not red_below_ema5:
+                    continue
+
+                # Most recent red-below-EMA5 candle found
+                rally_started = (
+                    close.iloc[k + 1] > open_.iloc[k + 1]   # next candle green
+                )
+
+                price_risen = (
+                    close.iloc[i] > close.iloc[k]           # current price above red close
+                )
+
+                rally_ok = bool(rally_started and price_risen)
+                break
+
+        # ==================================================
+        # 15. FINAL ENTRY
+        # ==================================================
+
+        if (
+            score >= min_score
+            and momentum_ok
+            and vol_ok
+            and strong_candle
+            and not_chasing
+            and ema_ok
+            and rally_ok                    # NEW
+        ):
+
+            reasons.append('RED_BELOW_EMA5_RALLY')          # NEW
+
+            if option_type == 'CE':
+
+                df.iat[
+                    i, df.columns.get_loc('st_sig')
+                ] = 1
+
+                df.iat[
+                    i, df.columns.get_loc('signal')
+                ] = 'BUY_CE'
+
+            else:
+
+                df.iat[
+                    i, df.columns.get_loc('st_sig')
+                ] = -1
+
+                df.iat[
+                    i, df.columns.get_loc('signal')
+                ] = 'BUY_PE'
+
+            df.iat[
+                i, df.columns.get_loc('reason')
+            ] = ' + '.join(reasons)
+
+    # ==================================================
+    # 16. REPORT
+    # ==================================================
+
+    if verbose:
+
+        signals = df[df['st_sig'] != 0]
+
+        print('\n' + '=' * 60)
+        print(f'{symbol} | 3-MIN OPTION BUYING ENGINE')
+        print('=' * 60)
+
+        print(f'Option Type: {option_type}')
+        print(f'Total candles: {len(df)}')
+        print(f'RSI available: {rsi.notna().sum()}')
+        print(f'Volume confirmed: {volume_ok.sum()}')
+        print(f'Closes above EMA{ema_period}: {(close > ema15).sum()}')
+        print(f'Bullish pivots: {len(pivot_lows)}')
+        print(f'Bearish pivots: {len(pivot_highs)}')
+
+        print(f'CE signals: {(df["st_sig"] == 1).sum()}')
+        print(f'PE signals: {(df["st_sig"] == -1).sum()}')
+
+    return df
+
 
 
 
