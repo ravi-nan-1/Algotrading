@@ -51,16 +51,16 @@ except ImportError as e:
 ssl_context = ssl.create_default_context(cafile=certifi.where())
 
 print("scikit-learn version:", sklearn.__version__)
-uri = "mongodb+srv://singhrajeev1470_db_user:kaPh8sxuaVFWWsSr@cluster0.mtmtbrr.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0&tls=true"
+#uri = "mongodb+srv://singhrajeev1470_db_user:kaPh8sxuaVFWWsSr@cluster0.mtmtbrr.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0&tls=true"
 
 # Connect to MongoDB
-client1 = MongoClient(uri, tls=True, tlsCAFile=certifi.where())
+#client1 = MongoClient(uri, tls=True, tlsCAFile=certifi.where())
 
 # Choose a database (it will be created if not exist)
-db = client1['AlgoTradingDB']
-print(db.list_collection_names())
-ce_collection = db["CE_Options"]
-pe_collection = db["PE_Options"]
+#db = client1['AlgoTradingDB']
+#print(db.list_collection_names())
+#ce_collection = db["CE_Options"]
+#pe_collection = db["PE_Options"]
 
 client = FivePaisaClient(cred=auth.cred)
 print(pyotp.TOTP(auth.token).now())
