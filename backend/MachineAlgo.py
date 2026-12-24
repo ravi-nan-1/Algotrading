@@ -931,613 +931,289 @@ import pandas as pd
 
 
 def super_trend(
-    symbol: str,
-    data: pd.DataFrame,
-    pivot_period: int = 3,
-    volume_period: int = 20,
-    min_volume_ratio: float = 1.20,
-    min_score: int = 5,
-    ema_period: int = 15,
-    max_ema_dist_atr: float = 2.5,
-    require_rising_ema: bool = True,
-    near_ema_atr: float = 1.5,
-    consol_lookback: int = 5,
-    consol_max_atr: float = 2.0,
-    ema5_period: int = 5,                 # NEW: fast EMA for red-candle base check
-    red_lookback: int = 10,               # NEW: how many candles back to look for the red candle
-    verbose: bool = True
-) -> pd.DataFrame:
+    symbol, data, pivot_period=5, min_count=1, maxpp=10, maxbars=200,
+    search="Regular/Hidden", showlast=False, dontconfirm=False, source="Close",
+    start_time=dt.time(9, 0), stoch_oversold=50.0, stoch_lookback=1,
+    min_pivot_atr_mult=0.0, cooldown_candles=1, verbose=True,
+    use_order_block_confluence=True, require_ob_confluence=False,
+    ob_min_displacement_atr=1.2, ob_max_age_bars=150,
+    ob_zone_buffer_atr_mult=0.05, ob_lookback_bars=None,
+    end_time=None, lookback_days=None, one_signal_per_pivot=True,
+    closed_candle_only=True, candle_minutes=3, as_of=None,
+    entry_mode="cmf", cmf_level=-0.15, cmf_rise_bars=2,
+    cmf_valid_bars=5,
+):
+    """
+    entry_mode="cmf": buy when CMF has been below cmf_level and then rises
+    for cmf_rise_bars candles in a row (one trade per dip).
+    The setup expires if no signal comes within cmf_valid_bars candles after
+    the last candle below cmf_level.
+    entry_mode="divergence": bullish divergence (10 indicators).
+    Both use bullish Order Block confluence.
+    Row i uses only rows <= i (except showlast=True). Timestamps are IST
+    candle-open times.
+    """
+    regular, hidden = "regular" in search.lower(), "hidden" in search.lower()
+    if not (regular or hidden):
+        raise ValueError("search must be 'Regular', 'Hidden' or 'Regular/Hidden'")
+    if entry_mode not in ("cmf", "divergence"):
+        raise ValueError("entry_mode must be 'cmf' or 'divergence'")
+    diverging = entry_mode == "divergence"
 
+    # ---------------- 1. Clean data ----------------
     df = data.copy()
-
-    # ==================================================
-    # 1. DATA PREPARATION
-    # ==================================================
-
-    if df.empty:
-        raise ValueError(f"{symbol}: Empty candle data")
-
-    if 'Datetime' in df.columns:
-        df['Datetime'] = pd.to_datetime(df['Datetime'])
-        df = df.set_index('Datetime')
-
-    df = df.sort_index()
-    df = df[~df.index.duplicated(keep='last')]
-
-    required = ['Open', 'High', 'Low', 'Close', 'Volume']
-
-    missing = [c for c in required if c not in df.columns]
-
-    if missing:
-        raise ValueError(f"Missing columns: {missing}")
-
-    for col in required:
-        df[col] = pd.to_numeric(df[col], errors='coerce')
-
-    df = df.dropna(subset=['Open', 'High', 'Low', 'Close'])
-
-    if len(df) < 20:
-        return _no_signal_result(df, verbose, symbol)
-
-    if pivot_period < 1 or volume_period < 1:
-        raise ValueError("Periods must be positive")
-
-    # Determine actual option type
-    if 'Option_Type' not in df.columns:
-        raise ValueError("Option_Type column is required")
-
-    option_types = (
-        df['Option_Type']
-        .dropna()
-        .astype(str)
-        .str.upper()
-        .unique()
-    )
-
-    if len(option_types) != 1 or option_types[0] not in ('CE', 'PE'):
-        raise ValueError(
-            f"Invalid or mixed Option_Type for {symbol}: {option_types}"
-        )
-
-    option_type = option_types[0]
-
-    open_ = df['Open']                    # NEW
-    close = df['Close']
-    high = df['High']
-    low = df['Low']
-    volume = df['Volume'].clip(lower=0)
-
-    # ==================================================
-    # 2. RSI - WILDER
-    # ==================================================
-
-    delta = close.diff()
-
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-
-    avg_gain = gain.ewm(
-        alpha=1 / 14,
-        adjust=False,
-        min_periods=14
-    ).mean()
-
-    avg_loss = loss.ewm(
-        alpha=1 / 14,
-        adjust=False,
-        min_periods=14
-    ).mean()
-
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-
-    rsi = 100 - (100 / (1 + rs))
-
-    rsi = rsi.mask(
-        (avg_loss == 0) & (avg_gain > 0), 100
-    )
-
-    rsi = rsi.mask(
-        (avg_gain == 0) & (avg_loss > 0), 0
-    )
-
-    rsi = rsi.mask(
-        (avg_gain == 0) & (avg_loss == 0), 50
-    )
-
-    df['rsi'] = rsi
-
-    # ==================================================
-    # 3. VOLUME CONFIRMATION
-    # ==================================================
-
-    avg_volume = volume.rolling(
-        volume_period,
-        min_periods=volume_period
-    ).mean()
-
-    volume_ratio = volume / avg_volume.replace(0, np.nan)
-
-    volume_ok = volume_ratio >= min_volume_ratio
-
-    df['avg_volume'] = avg_volume
-    df['volume_ratio'] = volume_ratio
-
-    # ==================================================
-    # 4. ATR - ANTI CHASING FILTER
-    # ==================================================
-
-    previous_close = close.shift(1)
-
-    tr = pd.concat(
-        [
-            high - low,
-            (high - previous_close).abs(),
-            (low - previous_close).abs()
-        ],
-        axis=1
-    ).max(axis=1)
-
-    atr = tr.ewm(
-        alpha=1 / 14,
-        adjust=False,
-        min_periods=14
-    ).mean()
-
-    df['atr'] = atr
-
-    # Use previous ATR to avoid allowing a huge current
-    # candle to inflate its own acceptable range.
-    previous_atr = atr.shift(1)
-
-    candle_range = high - low
-    candle_body = close - df['Open']
-
-    candle_position = (
-        (close - low) /
-        candle_range.replace(0, np.nan)
-    )
-
-    body_strength = (
-        candle_body.abs() /
-        candle_range.replace(0, np.nan)
-    )
-
-    # ==================================================
-    # 4B. EMA 15 TREND FILTER
-    # ==================================================
-
-    ema15 = close.ewm(
-        span=ema_period,
-        adjust=False,
-        min_periods=ema_period
-    ).mean()
-
-    ema_slope = ema15.diff()
-
-    # How far the close is above EMA, in ATR units
-    ema_dist_atr = (
-        (close - ema15) /
-        previous_atr.replace(0, np.nan)
-    )
-
-    # Fresh reclaim: closed above EMA now, at/below EMA on previous bar
-    ema_cross_up = (
-        (close > ema15)
-        & (close.shift(1) <= ema15.shift(1))
-    )
-
-    df['ema15'] = ema15
-    df['ema_dist_atr'] = ema_dist_atr
-    df['ema_cross_up'] = ema_cross_up
-
-    # ==================================================
-    # 4C. EMA 5  (NEW)
-    # Used to find the red candle that opened AND closed
-    # below EMA5 (the base from which a rally may start).
-    # ==================================================
-
-    ema5 = close.ewm(
-        span=ema5_period,
-        adjust=False,
-        min_periods=ema5_period
-    ).mean()
-
-    df['ema5'] = ema5
-
-    # ==================================================
-    # 5. PRICE BREAKOUT
-    # ==================================================
-
-    bullish_break = close > high.shift(1)
-
-    # ==================================================
-    # 5B. CONSOLIDATION CHECK
-    # ==================================================
-
-    consol_high = high.shift(1).rolling(
-        consol_lookback,
-        min_periods=consol_lookback
-    ).max()
-
-    consol_low = low.shift(1).rolling(
-        consol_lookback,
-        min_periods=consol_lookback
-    ).min()
-
-    consol_range = consol_high - consol_low
-
-    is_consolidating = (
-        consol_range <= consol_max_atr * previous_atr
-    )
-
-    df['consol_high'] = consol_high
-    df['is_consolidating'] = is_consolidating
-
-    # ==================================================
-    # 6. OUTPUT COLUMNS
-    # ==================================================
-
-    df['st_sig'] = 0
-    df['signal'] = ''
-    df['reason'] = ''
-    df['signal_score'] = 0
-    df['bullish_div'] = False
-    df['bearish_div'] = False
-
-    # ==================================================
-    # 7. CONFIRMED PIVOTS
-    # ==================================================
-
-    pivot_lows = []
-    pivot_highs = []
-
-    # No signal before all core indicators are ready.
-    start = max(
-        15,
-        volume_period - 1,
-        ema_period,
-        ema5_period,                      # NEW
-        2 * pivot_period
-    )
-
-    for i in range(start, len(df)):
-
-        center = i - pivot_period
-
-        if center < pivot_period:
+    if "Datetime" in df.columns:
+        df = df.set_index("Datetime")
+    df.index = pd.DatetimeIndex(pd.to_datetime(df.index), name="Datetime")
+    if df.index.tz is not None:
+        df.index = df.index.tz_convert("Asia/Kolkata").tz_localize(None)
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    if "Volume" not in df.columns:
+        df["Volume"] = 0.0
+    o, h, l, c = (df[x].astype(float) for x in ("Open", "High", "Low", "Close"))
+    v = df["Volume"].fillna(0).astype(float)
+    n = len(df)
+
+    # ---------------- 2. Indicators ----------------
+    nan = pd.Series(np.nan, index=df.index)
+    ok = lambda x: nan if x is None else x      # pandas_ta: None on short data
+
+    macd = ta.macd(c, 12, 26, 9) if n else None
+    df["rsi"] = ok(ta.rsi(c, length=14)) if n else nan
+    df["macd"] = nan if macd is None else macd.filter(like="MACD_").iloc[:, 0]
+    df["deltamacd"] = nan if macd is None else macd.filter(like="MACDh").iloc[:, 0]
+    df["moment"] = c.diff(10)
+    df["cci"] = ok(ta.cci(h, l, c, length=10)) if n else nan
+    low14, high14 = l.rolling(14).min(), h.rolling(14).max()
+    df["stk"] = (100 * (c - low14) / (high14 - low14).replace(0, np.nan)).rolling(3).mean()
+
+    has_vol = (v > 0).any()
+    if not diverging and n and not has_vol:
+        raise ValueError(f"{symbol}: CMF needs volume, but Volume is all zero")
+    vol = v if has_vol else nan
+    vsum = lambda w: vol.rolling(w).sum().replace(0, np.nan)
+    flow = (((c - l) - (h - c)) / (h - l).replace(0, np.nan) * vol).fillna(0)
+    df["obv"] = ok(ta.obv(c, v)) if has_vol else nan
+    df["vwmacd"] = (c * vol).rolling(12).sum() / vsum(12) - (c * vol).rolling(26).sum() / vsum(26)
+    df["cmf"] = flow.rolling(15).sum() / vsum(15)
+    df["mfi"] = ok(ta.mfi(h, l, c, v, length=14)) if has_vol else nan
+
+    # name: (column, weight, bonus levels checked in order, default bonus)
+    specs = {
+        "MACD":   ("macd",      0.80, [(-1e-12, 1.10)], 0.95),
+        "Hist":   ("deltamacd", 0.72, [(-1e-12, 1.10)], 0.95),
+        "RSI":    ("rsi",       0.78, [(20, 1.25), (25, 1.15), (30, 1.05), (40, 1.0)], 0.90),
+        "Stoch":  ("stk",       0.60, [(10, 1.20), (20, 1.10), (30, 1.0)], 0.88),
+        "CCI":    ("cci",       0.70, [(-200, 1.25), (-150, 1.15), (-100, 1.05), (-50, 1.0)], 0.90),
+        "MOM":    ("moment",    0.58, [(-1e-12, 1.05)], 0.95),
+        "OBV":    ("obv",       0.90, [], 1.0),
+        "VWMACD": ("vwmacd",    0.88, [(-1e-12, 1.10)], 0.95),
+        "CMF":    ("cmf",       0.68, [(-0.2, 1.15), (-1e-12, 1.05)], 0.95),
+        "MFI":    ("mfi",       0.95, [(15, 1.25), (20, 1.15), (30, 1.05), (40, 1.0)], 0.90),
+    }
+    values = {k: df[s[0]].replace([np.inf, -np.inf], np.nan).to_numpy(float)
+              for k, s in specs.items()}
+    for k, s in specs.items():
+        df[s[0]] = values[k]
+
+    for col, default in (("st_sig", 0), ("agree_count", 0), ("divergence_indicators", ""),
+                         ("reason", ""), ("div_score", np.nan), ("div_score_label", ""),
+                         ("div_score_breakdown", ""), ("ob_bull_active", False),
+                         ("ob_top", np.nan), ("ob_bottom", np.nan), ("ob_bar", -1),
+                         ("ob_confluence", "")):
+        df[col] = default
+
+    def put(row, **cols):
+        for col, val in cols.items():
+            df.iat[row, df.columns.get_loc(col)] = val
+
+    # ---------------- 3. Bar-by-bar engine ----------------
+    O, H, L, C = o.to_numpy(), h.to_numpy(), l.to_numpy(), c.to_numpy()
+    price = C if source.lower() == "close" else L
+    stk = df["stk"].to_numpy(float)
+    atr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()],
+                    axis=1).max(axis=1).rolling(14).mean().to_numpy()
+
+    days = df.index.normalize().unique()
+    first_day = days[-min(lookback_days, len(days))] if lookback_days and n else None
+    now = pd.Timestamp(as_of) if as_of else pd.Timestamp.now("Asia/Kolkata").tz_localize(None)
+    ob_lookback = ob_lookback_bars or max(pivot_period * 3, 20)
+    sp = 0 if dontconfirm else 1
+
+    pivots, obs, bears = [], [], []           # pivot lows, live OBs, red candles
+    swing_high, used_high = None, None
+    leg = 0
+    last_i, last_day, last_leg = -10**9, None, None
+    cmf = values["CMF"]
+    cmf_low, rises, cmf_day = None, 0, None
+    cmf_bar = -1                              # last bar below cmf_level
+    fired = []
+
+    for i in range(n):
+        # pivot low / high of bar i - pivot_period, confirmed now
+        mid = i - pivot_period
+        new_high = None
+        if i >= 2 * pivot_period:
+            left, right = slice(i - 2 * pivot_period, mid), slice(mid + 1, i + 1)
+            if price[mid] < price[left].min() and price[mid] <= price[right].min():
+                leg += 1
+                recent_high = C[max(0, i - maxbars):i + 1].max()
+                if (min_pivot_atr_mult <= 0 or np.isnan(atr[i]) or atr[i] == 0
+                        or recent_high - price[mid] >= atr[i] * min_pivot_atr_mult):
+                    pivots.insert(0, (i, price[mid]))
+                    del pivots[max(20, maxpp):]
+            if H[mid] > H[left].max() and H[mid] >= H[right].max():
+                new_high = (i, H[mid])
+
+        # ---- Order Blocks ----
+        if C[i] < O[i]:
+            bears.append(i)
+        if (swing_high and swing_high[0] != used_high and not np.isnan(atr[i])
+                and C[i] > swing_high[1]
+                and C[i] - swing_high[1] >= ob_min_displacement_atr * atr[i]):
+            used_high = swing_high[0]
+            j = next((b for b in reversed(bears) if b < i), None)
+            if j is not None and i - j <= ob_lookback:
+                buf = ob_zone_buffer_atr_mult * atr[i]
+                top, bottom = H[j] + buf, L[j] - buf
+                if not any(z[0] == j for z in obs) and not (C[j + 1:i + 1] < bottom).any():
+                    obs.append((j, top, bottom))
+        swing_high = new_high or swing_high     # usable from the next bar
+        obs = [z for z in obs if i - z[0] <= ob_max_age_bars and not C[i] < z[2]]
+        if obs:
+            j, top, bottom = min(obs, key=lambda z: abs(C[i] - (z[1] + z[2]) / 2))
+            put(i, ob_bull_active=True, ob_top=top, ob_bottom=bottom, ob_bar=j)
+
+        # ---- CMF dip -> rise ----
+        day = df.index[i].date()
+        if day != cmf_day:                      # no dip carried over from yesterday
+            cmf_day, cmf_low, rises = day, None, 0
+        x = cmf[i]
+        rises = rises + 1 if i and x > cmf[i - 1] else 0
+        if x < cmf_level:
+            cmf_low = x if cmf_low is None else min(cmf_low, x)
+            cmf_bar = i
+        elif cmf_low is not None and i - cmf_bar > cmf_valid_bars:
+            cmf_low = None                      # expired, needs a new dip
+        cmf_depth = cmf_low                     # None = no dip waiting
+        cmf_ready = cmf_depth is not None and rises >= cmf_rise_bars
+        if x > 0:                               # this dip is over
+            cmf_low = None
+
+        if i < max(2 * pivot_period, 1):
             continue
 
-        left = center - pivot_period
-        right = center + pivot_period + 1
-
-        low_window = low.iloc[left:right]
-        high_window = high.iloc[left:right]
-
-        center_rsi = rsi.iloc[center]
-
-        if pd.notna(center_rsi):
-
-            # Only unique confirmed pivot extremes
-            if (
-                low.iloc[center] == low_window.min()
-                and low_window.idxmin() == df.index[center]
-            ):
-
-                pivot_lows.append({
-                    'price': low.iloc[center],
-                    'rsi': center_rsi,
-                    'bar': center
-                })
-
-            if (
-                high.iloc[center] == high_window.max()
-                and high_window.idxmax() == df.index[center]
-            ):
-
-                pivot_highs.append({
-                    'price': high.iloc[center],
-                    'rsi': center_rsi,
-                    'bar': center
-                })
-
-        pivot_lows = pivot_lows[-5:]
-        pivot_highs = pivot_highs[-5:]
-
-        # ==================================================
-        # 8. BULLISH DIVERGENCE
-        # ==================================================
-
-        bullish_div = False
-
-        if len(pivot_lows) >= 2:
-
-            p1 = pivot_lows[-2]
-            p2 = pivot_lows[-1]
-
-            bullish_div = (
-                p2['price'] < p1['price']
-                and p2['rsi'] > p1['rsi']
-                and p2['bar'] > p1['bar']
-                and i - p2['bar'] <= 20
-            )
-
-        # ==================================================
-        # 9. BEARISH DIVERGENCE
-        # ==================================================
-
-        bearish_div = False
-
-        if len(pivot_highs) >= 2:
-
-            p1 = pivot_highs[-2]
-            p2 = pivot_highs[-1]
-
-            bearish_div = (
-                p2['price'] > p1['price']
-                and p2['rsi'] < p1['rsi']
-                and p2['bar'] > p1['bar']
-                and i - p2['bar'] <= 20
-            )
-
-        df.iat[
-            i, df.columns.get_loc('bullish_div')
-        ] = bullish_div
-
-        df.iat[
-            i, df.columns.get_loc('bearish_div')
-        ] = bearish_div
-
-        # ==================================================
-        # 10. MOMENTUM CONFIRMATION
-        # ==================================================
-
-        current_rsi = rsi.iloc[i]
-        previous_rsi = rsi.iloc[i - 1]
-
-        momentum_ok = (
-            pd.notna(current_rsi)
-            and pd.notna(previous_rsi)
-            and 52 <= current_rsi <= 78
-            and current_rsi > previous_rsi
-        )
-
-        # ==================================================
-        # 11. VOLUME CONFIRMATION
-        # ==================================================
-
-        vol_ok = bool(volume_ok.iloc[i])
-
-        # ==================================================
-        # 12. STRONG BUYING CANDLE
-        # ==================================================
-
-        strong_candle = (
-            candle_body.iloc[i] > 0
-            and candle_position.iloc[i] >= 0.70
-            and body_strength.iloc[i] >= 0.45
-        )
-
-        # ==================================================
-        # 13. AVOID CHASING BIG SPIKES
-        # ==================================================
-
-        atr_value = previous_atr.iloc[i]
-
-        not_chasing = (
-            pd.notna(atr_value)
-            and atr_value > 0
-            and candle_range.iloc[i] <= 2.0 * atr_value
-        )
-
-        # ==================================================
-        # 13B. EMA 15 CONFIRMATION
-        # ==================================================
-
-        ema_value = ema15.iloc[i]
-
-        ema_ok = (
-            pd.notna(ema_value)
-            and close.iloc[i] > ema_value
-            and (
-                not require_rising_ema
-                or ema_slope.iloc[i] > 0
-            )
-            and pd.notna(ema_dist_atr.iloc[i])
-            and ema_dist_atr.iloc[i] <= max_ema_dist_atr
-        )
-
-        # ==================================================
-        # 14. SIGNAL SCORE
-        # ==================================================
-
-        score = 0
-        reasons = []
-
-        # Breakout is mandatory
-        if bool(bullish_break.iloc[i]):
-            score += 2
-            reasons.append('PRICE_BREAKOUT')
-        else:
-            continue
-
-        # If the last few candles were consolidating, the close must
-        # also be above the consolidation high. Otherwise not checked.
-        if bool(is_consolidating.iloc[i]):
-            if bool(close.iloc[i] > consol_high.iloc[i]):
-                score += 1
-                reasons.append('CONSOLIDATION_BREAK')
-            else:
+        # ---- Divergences ----
+        hits = {}                                # indicator -> best score
+        for name, (_, weight, levels, default) in (specs.items() if diverging else ()):
+            s = values[name]
+            if not (dontconfirm or s[i] > s[i - 1] or C[i] > C[i - 1]):
                 continue
+            a, pa, ca = s[i - sp], price[i - sp], C[i - sp]
+            if np.isnan(a):
+                continue
+            bonus = 1.0 if name == "OBV" else next(
+                (m for limit, m in levels if a <= limit), default)
 
-        # EMA15 is mandatory (gate), extra points for quality
-        if ema_ok:
-            reasons.append('ABOVE_EMA15')
+            for is_regular, enabled, type_mult in ((True, regular, 1.10), (False, hidden, 0.95)):
+                if not enabled:
+                    continue
+                for pbar, pval in pivots[:maxpp]:
+                    length = i - pbar + pivot_period
+                    if length > maxbars:
+                        break
+                    if length <= 5 or length > i:
+                        continue
+                    b = s[i - length]
+                    diverges = (a > b and pa < pval) if is_regular else (a < b and pa > pval)
+                    if not diverges:
+                        continue
+                    span, cb = length - sp, C[i - length]
+                    k = np.arange(1, span)
+                    between = i - sp - k
+                    if not ((s[between] >= a - (a - b) / span * k).all()
+                            and (C[between] >= ca - (ca - cb) / span * k).all()):
+                        continue
+                    window = s[i - length:i - sp + 1]
+                    srng = np.ptp(window[~np.isnan(window)])
+                    crng = np.ptp(C[i - length:i - sp + 1])
+                    slope = 1.0
+                    if srng > 0 and crng > 0:
+                        r = (abs(a - b) / srng) / max(abs(ca - cb) / crng, 0.05)
+                        if r > 0:
+                            slope = next((m for limit, m in ((3, 1.20), (2, 1.15), (1.5, 1.10),
+                                          (1, 1.05), (0.5, 1.0)) if r >= limit), 0.90)
+                    score = min(weight * type_mult * bonus * slope * 100, 100)
+                    hits[name] = max(hits.get(name, 0), score)
+                    break                        # nearest matching pivot only
 
-            # Fresh reclaim of EMA15 = early entry
-            if bool(ema_cross_up.iloc[i]):
-                score += 1
-                reasons.append('EMA15_RECLAIM')
+        # ---- CMF entry ----
+        if not diverging and cmf_ready:
+            hits["CMF"] = 0.68 * (1.15 if cmf_depth <= -0.2 else 1.05) * 100
 
-            # Still close to EMA15 = not extended
-            if ema_dist_atr.iloc[i] <= near_ema_atr:
-                score += 1
-                reasons.append('EMA15_NEAR')
-        else:
+        obv_solo = list(hits) == ["OBV"]
+        if not hits or (diverging and len(hits) < min_count and not obv_solo):
             continue
 
-        if momentum_ok:
-            score += 1
-            reasons.append('RSI_MOMENTUM')
+        # ---- Score + OB confluence ----
+        ranked = sorted(hits.values(), reverse=True)
+        score = max(min(sum(ranked[:k]) / k * min(1 + 0.05 * (k - 1), 1.35), 100)
+                    for k in range(1, len(ranked) + 1))
+        note, mult = "", 1.0
+        if use_order_block_confluence or require_ob_confluence:
+            for _, top, bottom in obs:
+                if bottom <= L[i] <= top:
+                    note, mult = f"OB_CONFLUENCE[{bottom:.1f}-{top:.1f}]", 1.20
+                    break
+                if mult < 1.08 and 0 < L[i] - top <= top - bottom:
+                    note, mult = f"OB_NEAR[{bottom:.1f}-{top:.1f}]", 1.08
+        if use_order_block_confluence:
+            score = min(score * mult, 100)
+        if require_ob_confluence and not note:
+            continue
 
-            # RSI rising fast
-            if current_rsi - previous_rsi >= 3:
-                score += 1
-                reasons.append('RSI_ACCELERATING')
+        # ---- Signal filters ----
+        ts = df.index[i]
+        if ((start_time and ts.time() < start_time)
+                or (end_time and ts.time() > end_time)
+                or (diverging and not (stk[max(0, i - stoch_lookback + 1):i + 1]
+                                       <= stoch_oversold).any())
+                or (diverging and one_signal_per_pivot and leg == last_leg)
+                or (ts.date() == last_day and i - last_i < cooldown_candles)
+                or (closed_candle_only and ts + pd.Timedelta(minutes=candle_minutes) > now)):
+            continue
+        last_i, last_day, last_leg = i, ts.date(), leg
+        cmf_low = None                          # one trade per dip
+        if first_day is not None and ts < first_day:
+            continue
 
-        if vol_ok:
-            score += 1
-            reasons.append('VOLUME_SURGE')
+        label = ("VERY STRONG 🔥🔥🔥" if score >= 80 else "STRONG 🔥🔥" if score >= 65 else
+                 "MODERATE 🔥" if score >= 50 else "WEAK ⚠️" if score >= 35 else "VERY WEAK ❄️")
+        names = ", ".join(hits)
+        tag = ("MULTI_INDICATOR_BULLISH_DIVERGENCE" if diverging
+               else f"CMF_DIP_RISE cmf={cmf[i]:.3f} low={cmf_depth:.3f}")
+        put(i, st_sig=1, agree_count=len(hits), divergence_indicators=names,
+            div_score=round(score, 2), div_score_label=label, ob_confluence=note,
+            div_score_breakdown=" | ".join(
+                f"{k}={x:.1f}" for k, x in sorted(hits.items(), key=lambda t: -t[1])),
+            reason=(f"{tag} | agree={len(hits)} "
+                    f"| indicators=({names}) | stoch_k={stk[i]:.1f} "
+                    f"| div_score={score:.1f} ({label})"
+                    f"{' | ' + note if note else ''}"
+                    f"{' | OBV_SOLO' if obv_solo else ''}")[:250])
+        fired.append(i)
 
-            # Heavy volume
-            if volume_ratio.iloc[i] >= 2.0:
-                score += 1
-                reasons.append('VOLUME_STRONG')
-
-        if strong_candle:
-            score += 1
-            reasons.append('STRONG_CANDLE')
-
-            # Closed near the high with a big body
-            if (
-                candle_position.iloc[i] >= 0.85
-                and body_strength.iloc[i] >= 0.65
-            ):
-                score += 1
-                reasons.append('CLOSE_NEAR_HIGH')
-
-        if bullish_div:
-            score += 2
-            reasons.append('BULLISH_DIVERGENCE')
-
-        df.iat[
-            i, df.columns.get_loc('signal_score')
-        ] = score
-
-        # ==================================================
-        # 14B. RED CANDLE BELOW EMA5 -> RALLY CHECK  (NEW)
-        # Runs only when the trade is otherwise confirmed.
-        # Look back from the previous candle to find the most
-        # recent RED candle whose OPEN and CLOSE are both below
-        # EMA5. That candle is the base of the rally.
-        #   - the candle right after it must be green (rally began)
-        #   - the current close must be above the red candle's close
-        #     (price has risen from that position)
-        # If no such red candle exists, or price has not risen
-        # from it, the trade is stopped.
-        # ==================================================
-
-        rally_ok = False
-
-        if (
-            score >= min_score
-            and momentum_ok
-            and vol_ok
-            and strong_candle
-            and not_chasing
-            and ema_ok
-        ):
-
-            lowest_k = max(i - red_lookback, 0)
-
-            for k in range(i - 1, lowest_k - 1, -1):
-
-                ema5_k = ema5.iloc[k]
-
-                red_below_ema5 = (
-                    pd.notna(ema5_k)
-                    and close.iloc[k] < open_.iloc[k]       # red candle
-                    and open_.iloc[k] < ema5_k              # opened below EMA5
-                    and close.iloc[k] < ema5_k              # closed below EMA5
-                )
-
-                if not red_below_ema5:
-                    continue
-
-                # Most recent red-below-EMA5 candle found
-                rally_started = (
-                    close.iloc[k + 1] > open_.iloc[k + 1]   # next candle green
-                )
-
-                price_risen = (
-                    close.iloc[i] > close.iloc[k]           # current price above red close
-                )
-
-                rally_ok = bool(rally_started and price_risen)
-                break
-
-        # ==================================================
-        # 15. FINAL ENTRY
-        # ==================================================
-
-        if (
-            score >= min_score
-            and momentum_ok
-            and vol_ok
-            and strong_candle
-            and not_chasing
-            and ema_ok
-            and rally_ok                    # NEW
-        ):
-
-            reasons.append('RED_BELOW_EMA5_RALLY')          # NEW
-
-            if option_type == 'CE':
-
-                df.iat[
-                    i, df.columns.get_loc('st_sig')
-                ] = 1
-
-                df.iat[
-                    i, df.columns.get_loc('signal')
-                ] = 'BUY_CE'
-
-            else:
-
-                df.iat[
-                    i, df.columns.get_loc('st_sig')
-                ] = -1
-
-                df.iat[
-                    i, df.columns.get_loc('signal')
-                ] = 'BUY_PE'
-
-            df.iat[
-                i, df.columns.get_loc('reason')
-            ] = ' + '.join(reasons)
-
-    # ==================================================
-    # 16. REPORT
-    # ==================================================
+    if showlast:
+        for i in fired[:-1]:
+            put(i, st_sig=0, agree_count=0, divergence_indicators="", reason="",
+                div_score=np.nan, div_score_label="", div_score_breakdown="", ob_confluence="")
+        fired = fired[-1:]
 
     if verbose:
-
-        signals = df[df['st_sig'] != 0]
-
-        print('\n' + '=' * 60)
-        print(f'{symbol} | 3-MIN OPTION BUYING ENGINE')
-        print('=' * 60)
-
-        print(f'Option Type: {option_type}')
-        print(f'Total candles: {len(df)}')
-        print(f'RSI available: {rsi.notna().sum()}')
-        print(f'Volume confirmed: {volume_ok.sum()}')
-        print(f'Closes above EMA{ema_period}: {(close > ema15).sum()}')
-        print(f'Bullish pivots: {len(pivot_lows)}')
-        print(f'Bearish pivots: {len(pivot_highs)}')
-
-        print(f'CE signals: {(df["st_sig"] == 1).sum()}')
-        print(f'PE signals: {(df["st_sig"] == -1).sum()}')
-
+        print(f"{symbol}: {n} candles, {len(fired)} signals")
+        for i in fired[-10:]:
+            print(f"  {df.index[i]}  close={C[i]:.2f}  {df['reason'].iat[i]}")
     return df
 
 
