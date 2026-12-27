@@ -941,7 +941,7 @@ def super_trend(
     end_time=None, lookback_days=None, one_signal_per_pivot=True,
     closed_candle_only=True, candle_minutes=3, as_of=None,
     entry_mode="cmf", cmf_level=-0.15, cmf_rise_bars=2,
-    cmf_valid_bars=5,
+    cmf_valid_bars=5, cvi_min=-16.0, cvi_max=15.0, cvi_length=10,
 ):
     """
     entry_mode="cmf": buy when CMF has been below cmf_level and then rises
@@ -950,6 +950,8 @@ def super_trend(
     the last candle below cmf_level.
     entry_mode="divergence": bullish divergence (10 indicators).
     Both use bullish Order Block confluence.
+    A trade is taken only if cvi_min < Chaikin Volatility (CVI) < cvi_max.
+    Rejected trades are stored in the reject_reason column and printed when verbose.
     Row i uses only rows <= i (except showlast=True). Timestamps are IST
     candle-open times.
     """
@@ -958,6 +960,8 @@ def super_trend(
         raise ValueError("search must be 'Regular', 'Hidden' or 'Regular/Hidden'")
     if entry_mode not in ("cmf", "divergence"):
         raise ValueError("entry_mode must be 'cmf' or 'divergence'")
+    if cvi_min >= cvi_max:
+        raise ValueError("cvi_min must be less than cvi_max")
     diverging = entry_mode == "divergence"
 
     # ---------------- 1. Clean data ----------------
@@ -999,6 +1003,10 @@ def super_trend(
     df["cmf"] = flow.rolling(15).sum() / vsum(15)
     df["mfi"] = ok(ta.mfi(h, l, c, v, length=14)) if has_vol else nan
 
+    # Chaikin Volatility: % change of EMA(High - Low) over cvi_length candles
+    hl_ema = (h - l).ewm(span=cvi_length, adjust=False, min_periods=cvi_length).mean()
+    df["cvi"] = (hl_ema / hl_ema.shift(cvi_length).replace(0, np.nan) - 1) * 100
+
     # name: (column, weight, bonus levels checked in order, default bonus)
     specs = {
         "MACD":   ("macd",      0.80, [(-1e-12, 1.10)], 0.95),
@@ -1021,7 +1029,7 @@ def super_trend(
                          ("reason", ""), ("div_score", np.nan), ("div_score_label", ""),
                          ("div_score_breakdown", ""), ("ob_bull_active", False),
                          ("ob_top", np.nan), ("ob_bottom", np.nan), ("ob_bar", -1),
-                         ("ob_confluence", "")):
+                         ("ob_confluence", ""), ("reject_reason", "")):
         df[col] = default
 
     def put(row, **cols):
@@ -1032,6 +1040,7 @@ def super_trend(
     O, H, L, C = o.to_numpy(), h.to_numpy(), l.to_numpy(), c.to_numpy()
     price = C if source.lower() == "close" else L
     stk = df["stk"].to_numpy(float)
+    cvi = df["cvi"].to_numpy(float)
     atr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()],
                     axis=1).max(axis=1).rolling(14).mean().to_numpy()
 
@@ -1048,7 +1057,7 @@ def super_trend(
     cmf = values["CMF"]
     cmf_low, rises, cmf_day = None, 0, None
     cmf_bar = -1                              # last bar below cmf_level
-    fired = []
+    fired, rejected = [], []
 
     for i in range(n):
         # pivot low / high of bar i - pivot_period, confirmed now
@@ -1193,12 +1202,24 @@ def super_trend(
         names = ", ".join(hits)
         tag = ("MULTI_INDICATOR_BULLISH_DIVERGENCE" if diverging
                else f"CMF_DIP_RISE cmf={cmf[i]:.3f} low={cmf_depth:.3f}")
+
+        # ---- CVI filter ----
+        if not cvi_min < cvi[i] < cvi_max:       # also rejects NaN (warm-up)
+            why = ("no CVI yet" if np.isnan(cvi[i]) else
+                   f"at/below min {cvi_min}" if cvi[i] <= cvi_min else
+                   f"at/above max {cvi_max}")
+            put(i, reject_reason=(f"REJECTED CVI={cvi[i]:.2f} ({why}) "
+                                  f"| {tag} | div_score={score:.1f}"))
+            rejected.append(i)
+            continue
+
         put(i, st_sig=1, agree_count=len(hits), divergence_indicators=names,
             div_score=round(score, 2), div_score_label=label, ob_confluence=note,
             div_score_breakdown=" | ".join(
                 f"{k}={x:.1f}" for k, x in sorted(hits.items(), key=lambda t: -t[1])),
             reason=(f"{tag} | agree={len(hits)} "
                     f"| indicators=({names}) | stoch_k={stk[i]:.1f} "
+                    f"| cvi={cvi[i]:.2f} "
                     f"| div_score={score:.1f} ({label})"
                     f"{' | ' + note if note else ''}"
                     f"{' | OBV_SOLO' if obv_solo else ''}")[:250])
@@ -1211,9 +1232,12 @@ def super_trend(
         fired = fired[-1:]
 
     if verbose:
-        print(f"{symbol}: {n} candles, {len(fired)} signals")
+        print(f"{symbol}: {n} candles, {len(fired)} signals, "
+              f"{len(rejected)} rejected by CVI filter")
         for i in fired[-10:]:
             print(f"  {df.index[i]}  close={C[i]:.2f}  {df['reason'].iat[i]}")
+        for i in rejected:
+            print(f"  {df.index[i]}  close={C[i]:.2f}  {df['reject_reason'].iat[i]}")
     return df
 
 
