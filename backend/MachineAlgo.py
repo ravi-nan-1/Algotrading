@@ -76,7 +76,7 @@ Total_Cash = 10000
 Max_Position = 1
 Total_Cash_per_position = int(Total_Cash / Max_Position)
 
-Take_Profit = 10
+Take_Profit = 20
 
 #Tickers = ['NIFTY 08 MAY 2025 CE 24400.00','NIFTY 08 MAY 2025 PE 24400.00']
 
@@ -941,17 +941,24 @@ def super_trend(
     end_time=None, lookback_days=None, one_signal_per_pivot=True,
     closed_candle_only=True, candle_minutes=3, as_of=None,
     entry_mode="cmf", cmf_level=-0.15, cmf_rise_bars=2,
-    cmf_valid_bars=5, cvi_min=-16.0, cvi_max=15.0, cvi_length=10,
+    cmf_valid_bars=5, cvi_min=-30.0, cvi_max=15.0, cvi_length=10,
+    require_green=True,
 ):
     """
     entry_mode="cmf": buy when CMF has been below cmf_level and then rises
-    for cmf_rise_bars candles in a row (one trade per dip).
+    for cmf_rise_bars candles in a row. ONE trade per dip: after a trade,
+    CMF must recover to cmf_level or higher before a new dip can be armed.
+    A signal rejected by the CVI filter does not use up the dip.
     The setup expires if no signal comes within cmf_valid_bars candles after
     the last candle below cmf_level.
     entry_mode="divergence": bullish divergence (10 indicators).
+    require_green: the signal candle must close above its open. A red candle
+    is rejected (logged) and does not use up the dip.
     Both use bullish Order Block confluence.
     A trade is taken only if cvi_min < Chaikin Volatility (CVI) < cvi_max.
+    Pass cvi_min=None to switch the lower limit off.
     Rejected trades are stored in the reject_reason column and printed when verbose.
+    The same buy logic is used for CE and PE, each on its own premium candles.
     Row i uses only rows <= i (except showlast=True). Timestamps are IST
     candle-open times.
     """
@@ -960,6 +967,8 @@ def super_trend(
         raise ValueError("search must be 'Regular', 'Hidden' or 'Regular/Hidden'")
     if entry_mode not in ("cmf", "divergence"):
         raise ValueError("entry_mode must be 'cmf' or 'divergence'")
+    if cvi_min is None:
+        cvi_min = -np.inf
     if cvi_min >= cvi_max:
         raise ValueError("cvi_min must be less than cvi_max")
     diverging = entry_mode == "divergence"
@@ -1057,6 +1066,7 @@ def super_trend(
     cmf = values["CMF"]
     cmf_low, rises, cmf_day = None, 0, None
     cmf_bar = -1                              # last bar below cmf_level
+    cmf_used = False                          # this dip already gave a trade
     fired, rejected = [], []
 
     for i in range(n):
@@ -1096,11 +1106,14 @@ def super_trend(
 
         # ---- CMF dip -> rise ----
         day = df.index[i].date()
-        if day != cmf_day:                      # no dip carried over from yesterday
-            cmf_day, cmf_low, rises = day, None, 0
+        new_day = day != cmf_day
+        if new_day:                             # no dip carried over from yesterday
+            cmf_day, cmf_low, rises, cmf_used = day, None, 0, False
         x = cmf[i]
-        rises = rises + 1 if i and x > cmf[i - 1] else 0
-        if x < cmf_level:
+        rises = rises + 1 if not new_day and i and x > cmf[i - 1] else 0
+        if x >= cmf_level:
+            cmf_used = False                    # recovered: next dip is a new one
+        if x < cmf_level and not cmf_used:
             cmf_low = x if cmf_low is None else min(cmf_low, x)
             cmf_bar = i
         elif cmf_low is not None and i - cmf_bar > cmf_valid_bars:
@@ -1192,10 +1205,6 @@ def super_trend(
                 or (ts.date() == last_day and i - last_i < cooldown_candles)
                 or (closed_candle_only and ts + pd.Timedelta(minutes=candle_minutes) > now)):
             continue
-        last_i, last_day, last_leg = i, ts.date(), leg
-        cmf_low = None                          # one trade per dip
-        if first_day is not None and ts < first_day:
-            continue
 
         label = ("VERY STRONG 🔥🔥🔥" if score >= 80 else "STRONG 🔥🔥" if score >= 65 else
                  "MODERATE 🔥" if score >= 50 else "WEAK ⚠️" if score >= 35 else "VERY WEAK ❄️")
@@ -1203,14 +1212,26 @@ def super_trend(
         tag = ("MULTI_INDICATOR_BULLISH_DIVERGENCE" if diverging
                else f"CMF_DIP_RISE cmf={cmf[i]:.3f} low={cmf_depth:.3f}")
 
-        # ---- CVI filter ----
+        # ---- CVI + green candle filters (a rejection does not use up the dip) ----
+        why = []
         if not cvi_min < cvi[i] < cvi_max:       # also rejects NaN (warm-up)
-            why = ("no CVI yet" if np.isnan(cvi[i]) else
-                   f"at/below min {cvi_min}" if cvi[i] <= cvi_min else
-                   f"at/above max {cvi_max}")
-            put(i, reject_reason=(f"REJECTED CVI={cvi[i]:.2f} ({why}) "
-                                  f"| {tag} | div_score={score:.1f}"))
-            rejected.append(i)
+            why.append("no CVI yet" if np.isnan(cvi[i]) else
+                       f"CVI={cvi[i]:.2f} at/below min {cvi_min}" if cvi[i] <= cvi_min else
+                       f"CVI={cvi[i]:.2f} at/above max {cvi_max}")
+        if require_green and not C[i] > O[i]:
+            why.append("candle not green")
+        if why:
+            if first_day is None or ts >= first_day:
+                put(i, reject_reason=(f"REJECTED {'; '.join(why)} "
+                                      f"| {tag} | div_score={score:.1f}"))
+                rejected.append(i)
+            continue
+
+        # ---- Trade accepted ----
+        last_i, last_day, last_leg = i, ts.date(), leg
+        if not diverging:
+            cmf_low, cmf_used = None, x < cmf_level   # one trade per dip; already recovered = next fall is new
+        if first_day is not None and ts < first_day:
             continue
 
         put(i, st_sig=1, agree_count=len(hits), divergence_indicators=names,
@@ -1233,7 +1254,7 @@ def super_trend(
 
     if verbose:
         print(f"{symbol}: {n} candles, {len(fired)} signals, "
-              f"{len(rejected)} rejected by CVI filter")
+              f"{len(rejected)} rejected by filters")
         for i in fired[-10:]:
             print(f"  {df.index[i]}  close={C[i]:.2f}  {df['reason'].iat[i]}")
         for i in rejected:
