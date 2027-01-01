@@ -930,8 +930,22 @@ import numpy as np
 import pandas as pd
 
 
+def _detect_option_type(symbol, df=None):
+    """Detect 'CE' or 'PE' from symbol string (e.g. 'NIFTY 05 JAN 2027 PE 25300', 'NIFTY25200CE')."""
+    s = str(symbol).upper()
+    if re.search(r"(?:^|[\s_\-\d])CE(?:$|[\s_\-\d])", s) or s.endswith("CE"):
+        return "CE"
+    if re.search(r"(?:^|[\s_\-\d])PE(?:$|[\s_\-\d])", s) or s.endswith("PE"):
+        return "PE"
+    if df is not None and "Option_Type" in df.columns and len(df):
+        ot = str(df["Option_Type"].iloc[0]).upper().strip()
+        if ot in ("CE", "PE"):
+            return ot
+    return None
+
+
 def super_trend(
-    symbol, data, pivot_period=5, min_count=1, maxpp=10, maxbars=200,
+    symbol, data, pivot_period=8, min_count=1, maxpp=10, maxbars=200,
     search="Regular/Hidden", showlast=False, dontconfirm=False, source="Close",
     start_time=dt.time(9, 0), stoch_oversold=50.0, stoch_lookback=1,
     min_pivot_atr_mult=0.0, cooldown_candles=1, verbose=True,
@@ -940,38 +954,51 @@ def super_trend(
     ob_zone_buffer_atr_mult=0.05, ob_lookback_bars=None,
     end_time=None, lookback_days=None, one_signal_per_pivot=True,
     closed_candle_only=True, candle_minutes=3, as_of=None,
-    entry_mode="cmf", cmf_level=-0.15, cmf_rise_bars=2,
+    entry_mode="selective", cmf_level=-0.15, cmf_rise_bars=2,
     cmf_valid_bars=5, cvi_min=-30.0, cvi_max=15.0, cvi_length=10,
-    require_green=True,
+    stoch_level=20.0, stoch_cmf_rise_bars=1, stoch_arm_bars=6,
+    stop_atr=1.5, target_atr=2.5, max_bars=10,
+    last_entry=dt.time(15, 0), square_off=dt.time(15, 15),
+    avoid_midday=True, midday_start=dt.time(11, 30), midday_end=dt.time(13, 30),
+    ce_min_body_pct=0.50, ce_cci_dip=-100.0, ce_cci_lookback=5,
+    pe_max_rsi=55.0, ema_slow=15,
 ):
     """
-    entry_mode="cmf": buy when CMF has been below cmf_level and then rises
-    for cmf_rise_bars candles in a row. ONE trade per dip: after a trade,
-    CMF must recover to cmf_level or higher before a new dip can be armed.
-    A signal rejected by the CVI filter does not use up the dip.
-    The setup expires if no signal comes within cmf_valid_bars candles after
-    the last candle below cmf_level.
-    entry_mode="divergence": bullish divergence (10 indicators).
-    require_green: the signal candle must close above its open. A red candle
-    is rejected (logged) and does not use up the dip.
-    Both use bullish Order Block confluence.
-    A trade is taken only if cvi_min < Chaikin Volatility (CVI) < cvi_max.
-    Pass cvi_min=None to switch the lower limit off.
-    Rejected trades are stored in the reject_reason column and printed when verbose.
-    The same buy logic is used for CE and PE, each on its own premium candles.
-    Row i uses only rows <= i (except showlast=True). Timestamps are IST
-    candle-open times.
+    entry_mode="selective" (default): symbol-aware CE/PE rules (no midday chop).
+      - BUY CE (detected from symbol):
+          Mandatory: strong bullish candle (body > ce_min_body_pct of range),
+          CMF rising, outside midday (11:30-13:30) and <= last_entry.
+          Trigger (either):
+            1. OB Continuation: active bullish OB + Close > prev High + DeltaMACD rising.
+            2. Deep CCI Reversal: CCI(10) < -100 in prior 5 bars + CCI crosses above 0.
+          Exit: SL = entry - stop_atr*ATR, Target = entry + target_atr*ATR,
+                time exit after max_bars, square off at square_off.
+      - BUY PE (detected from symbol):
+          Mandatory: outside midday (11:30-13:30) and <= last_entry.
+          Trigger (all):
+            1. ARM: slow %K and %D both < stoch_level within prior stoch_arm_bars (6).
+            2. CROSS: %K crosses stoch_level from below to above.
+            3. CMF rising and RSI(14) < pe_max_rsi (55).
+          Exit: SL = entry - stop_atr*ATR, no fixed target; after a close above
+                EMA(ema_slow), exit on first closed candle below EMA(ema_slow),
+                square off at square_off.
+    Also supports entry_mode="stoch", "cmf", and "divergence".
+    Row i uses only rows <= i (except showlast=True). Timestamps are IST candle-open times.
     """
     regular, hidden = "regular" in search.lower(), "hidden" in search.lower()
     if not (regular or hidden):
         raise ValueError("search must be 'Regular', 'Hidden' or 'Regular/Hidden'")
-    if entry_mode not in ("cmf", "divergence"):
-        raise ValueError("entry_mode must be 'cmf' or 'divergence'")
+    if entry_mode not in ("selective", "stoch", "cmf", "divergence"):
+        raise ValueError("entry_mode must be 'selective', 'stoch', 'cmf' or 'divergence'")
     if cvi_min is None:
         cvi_min = -np.inf
     if cvi_min >= cvi_max:
         raise ValueError("cvi_min must be less than cvi_max")
+
+    sel_mode = entry_mode == "selective"
     diverging = entry_mode == "divergence"
+    stoch_mode = entry_mode == "stoch"
+    cmf_mode = entry_mode == "cmf"
 
     # ---------------- 1. Clean data ----------------
     df = data.copy()
@@ -988,6 +1015,12 @@ def super_trend(
     v = df["Volume"].fillna(0).astype(float)
     n = len(df)
 
+    opt_type = _detect_option_type(symbol, df)
+    if sel_mode and opt_type not in ("CE", "PE"):
+        raise ValueError(f"{symbol}: could not detect CE or PE from symbol or Option_Type column")
+    is_ce = opt_type == "CE"
+    is_pe = opt_type == "PE"
+
     # ---------------- 2. Indicators ----------------
     nan = pd.Series(np.nan, index=df.index)
     ok = lambda x: nan if x is None else x      # pandas_ta: None on short data
@@ -999,7 +1032,10 @@ def super_trend(
     df["moment"] = c.diff(10)
     df["cci"] = ok(ta.cci(h, l, c, length=10)) if n else nan
     low14, high14 = l.rolling(14).min(), h.rolling(14).max()
+    # slow stochastic (14, 3, 3): stk = %K, stoch_d = %D
     df["stk"] = (100 * (c - low14) / (high14 - low14).replace(0, np.nan)).rolling(3).mean()
+    df["stoch_d"] = df["stk"].rolling(3).mean()
+    df["ema_slow"] = c.ewm(span=ema_slow, adjust=False, min_periods=ema_slow).mean()
 
     has_vol = (v > 0).any()
     if not diverging and n and not has_vol:
@@ -1038,18 +1074,30 @@ def super_trend(
                          ("reason", ""), ("div_score", np.nan), ("div_score_label", ""),
                          ("div_score_breakdown", ""), ("ob_bull_active", False),
                          ("ob_top", np.nan), ("ob_bottom", np.nan), ("ob_bar", -1),
-                         ("ob_confluence", ""), ("reject_reason", "")):
+                         ("ob_confluence", ""), ("reject_reason", ""),
+                         ("stoch_state", ""), ("entry_price", np.nan), ("sl_price", np.nan),
+                         ("target_price", np.nan), ("exit_sig", 0),
+                         ("exit_price", np.nan), ("exit_reason", "")):
         df[col] = default
 
     def put(row, **cols):
         for col, val in cols.items():
             df.iat[row, df.columns.get_loc(col)] = val
 
+    def level_bonus(name, value):
+        _, _, levels, default = specs[name]
+        return next((m for limit, m in levels if value <= limit), default)
+
     # ---------------- 3. Bar-by-bar engine ----------------
     O, H, L, C = o.to_numpy(), h.to_numpy(), l.to_numpy(), c.to_numpy()
     price = C if source.lower() == "close" else L
     stk = df["stk"].to_numpy(float)
+    std = df["stoch_d"].to_numpy(float)
     cvi = df["cvi"].to_numpy(float)
+    cci = values["CCI"]
+    rsi = values["RSI"]
+    dmacd = values["Hist"]
+    slow = df["ema_slow"].to_numpy(float)
     atr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()],
                     axis=1).max(axis=1).rolling(14).mean().to_numpy()
 
@@ -1059,14 +1107,16 @@ def super_trend(
     ob_lookback = ob_lookback_bars or max(pivot_period * 3, 20)
     sp = 0 if dontconfirm else 1
 
-    pivots, obs, bears = [], [], []           # pivot lows, live OBs, red candles
+    pivots, obs, bears = [], [], []
     swing_high, used_high = None, None
     leg = 0
     last_i, last_day, last_leg = -10**9, None, None
     cmf = values["CMF"]
     cmf_low, rises, cmf_day = None, 0, None
-    cmf_bar = -1                              # last bar below cmf_level
-    cmf_used = False                          # this dip already gave a trade
+    cmf_bar = -1
+    cmf_used = False
+    arm_bar = None          # PE selective: last oversold candle within stoch_arm_bars
+    cci_dip_bar = None      # CE selective: last CCI < ce_cci_dip candle within ce_cci_lookback
     fired, rejected = [], []
 
     for i in range(n):
@@ -1098,36 +1148,58 @@ def super_trend(
                 top, bottom = H[j] + buf, L[j] - buf
                 if not any(z[0] == j for z in obs) and not (C[j + 1:i + 1] < bottom).any():
                     obs.append((j, top, bottom))
-        swing_high = new_high or swing_high     # usable from the next bar
+        swing_high = new_high or swing_high
         obs = [z for z in obs if i - z[0] <= ob_max_age_bars and not C[i] < z[2]]
-        if obs:
+        ob_active = bool(obs)
+        if ob_active:
             j, top, bottom = min(obs, key=lambda z: abs(C[i] - (z[1] + z[2]) / 2))
             put(i, ob_bull_active=True, ob_top=top, ob_bottom=bottom, ob_bar=j)
 
-        # ---- CMF dip -> rise ----
+        # ---- Intraday state reset & CMF ----
         day = df.index[i].date()
         new_day = day != cmf_day
-        if new_day:                             # no dip carried over from yesterday
+        if new_day:
             cmf_day, cmf_low, rises, cmf_used = day, None, 0, False
+            arm_bar, cci_dip_bar = None, None
         x = cmf[i]
         rises = rises + 1 if not new_day and i and x > cmf[i - 1] else 0
         if x >= cmf_level:
-            cmf_used = False                    # recovered: next dip is a new one
+            cmf_used = False
         if x < cmf_level and not cmf_used:
             cmf_low = x if cmf_low is None else min(cmf_low, x)
             cmf_bar = i
         elif cmf_low is not None and i - cmf_bar > cmf_valid_bars:
-            cmf_low = None                      # expired, needs a new dip
-        cmf_depth = cmf_low                     # None = no dip waiting
-        cmf_ready = cmf_depth is not None and rises >= cmf_rise_bars
-        if x > 0:                               # this dip is over
             cmf_low = None
+        cmf_depth = cmf_low
+        cmf_ready = cmf_depth is not None and rises >= cmf_rise_bars
+        if x > 0:
+            cmf_low = None
+
+        # ---- Stochastic state (legacy stoch mode + selective PE arm) ----
+        armed = (not new_day and i > 0
+                 and stk[i - 1] < stoch_level and std[i - 1] < stoch_level)
+        stoch_ready = armed and stk[i] > stoch_level and rises >= stoch_cmf_rise_bars
+
+        if stk[i] < stoch_level and std[i] < stoch_level:
+            arm_bar = i
+        elif arm_bar is not None and i - arm_bar > stoch_arm_bars:
+            arm_bar = None
+
+        if not new_day and i > 0 and cci[i - 1] < ce_cci_dip:
+            cci_dip_bar = i - 1
+        elif cci_dip_bar is not None and i - cci_dip_bar > ce_cci_lookback:
+            cci_dip_bar = None
+
+        if stoch_mode:
+            put(i, stoch_state="ARMED" if stk[i] < stoch_level and std[i] < stoch_level else "")
+        elif sel_mode and is_pe and arm_bar is not None:
+            put(i, stoch_state="ARMED")
 
         if i < max(2 * pivot_period, 1):
             continue
 
         # ---- Divergences ----
-        hits = {}                                # indicator -> best score
+        hits = {}
         for name, (_, weight, levels, default) in (specs.items() if diverging else ()):
             s = values[name]
             if not (dontconfirm or s[i] > s[i - 1] or C[i] > C[i - 1]):
@@ -1168,11 +1240,51 @@ def super_trend(
                                           (1, 1.05), (0.5, 1.0)) if r >= limit), 0.90)
                     score = min(weight * type_mult * bonus * slope * 100, 100)
                     hits[name] = max(hits.get(name, 0), score)
-                    break                        # nearest matching pivot only
+                    break
+
+        # ---- Selective CE / PE entry ----
+        sel_tag = ""
+        if sel_mode:
+            rng = H[i] - L[i]
+            body_pct = (C[i] - O[i]) / rng if rng > 0 else 0.0
+            cmf_up = rises >= 1
+
+            if is_ce and body_pct > ce_min_body_pct and cmf_up:
+                ce_cont = (ob_active and C[i] > H[i - 1]
+                           and not np.isnan(dmacd[i]) and not np.isnan(dmacd[i - 1])
+                           and dmacd[i] > dmacd[i - 1])
+                ce_rev = (cci_dip_bar is not None
+                          and not np.isnan(cci[i - 1]) and not np.isnan(cci[i])
+                          and cci[i - 1] <= 0.0 < cci[i])
+                if ce_cont:
+                    hits["Hist"] = 75.0
+                    hits["CMF"] = min(specs["CMF"][1] * level_bonus("CMF", cmf[i]) * 100, 100)
+                    sel_tag = f"CE_OB_CONT body={body_pct:.0%} dmacd_up cmf={cmf[i - 1]:.3f}->{cmf[i]:.3f}"
+                elif ce_rev:
+                    hits["CCI"] = 80.0
+                    hits["CMF"] = min(specs["CMF"][1] * level_bonus("CMF", cmf[i]) * 100, 100)
+                    sel_tag = f"CE_CCI_REV body={body_pct:.0%} cci={cci[i - 1]:.1f}->{cci[i]:.1f} cmf={cmf[i]:.3f}"
+
+            elif is_pe:
+                pe_ready = (arm_bar is not None and i > arm_bar
+                            and stk[i - 1] <= stoch_level < stk[i]
+                            and cmf_up
+                            and not np.isnan(rsi[i]) and rsi[i] < pe_max_rsi)
+                if pe_ready:
+                    hits["Stoch"] = min(specs["Stoch"][1] * level_bonus("Stoch", stk[arm_bar]) * 100, 100)
+                    hits["CMF"] = min(specs["CMF"][1] * level_bonus("CMF", cmf[i]) * 100, 100)
+                    hits["RSI"] = min(specs["RSI"][1] * level_bonus("RSI", rsi[i]) * 100, 100)
+                    sel_tag = (f"PE_STOCH_REV armed={df.index[arm_bar]:%H:%M} "
+                               f"k={stk[i]:.1f} rsi={rsi[i]:.1f} cmf={cmf[i - 1]:.3f}->{cmf[i]:.3f}")
 
         # ---- CMF entry ----
-        if not diverging and cmf_ready:
+        if cmf_mode and cmf_ready:
             hits["CMF"] = 0.68 * (1.15 if cmf_depth <= -0.2 else 1.05) * 100
+
+        # ---- Stochastic entry ----
+        if stoch_mode and stoch_ready:
+            for name, value in (("Stoch", stk[i - 1]), ("CMF", cmf[i])):
+                hits[name] = min(specs[name][1] * level_bonus(name, value) * 100, 100)
 
         obv_solo = list(hits) == ["OBV"]
         if not hits or (diverging and len(hits) < min_count and not obv_solo):
@@ -1197,8 +1309,10 @@ def super_trend(
 
         # ---- Signal filters ----
         ts = df.index[i]
+        in_midday = avoid_midday and (midday_start <= ts.time() < midday_end)
         if ((start_time and ts.time() < start_time)
                 or (end_time and ts.time() > end_time)
+                or (sel_mode and (in_midday or ts.time() > last_entry))
                 or (diverging and not (stk[max(0, i - stoch_lookback + 1):i + 1]
                                        <= stoch_oversold).any())
                 or (diverging and one_signal_per_pivot and leg == last_leg)
@@ -1209,28 +1323,33 @@ def super_trend(
         label = ("VERY STRONG 🔥🔥🔥" if score >= 80 else "STRONG 🔥🔥" if score >= 65 else
                  "MODERATE 🔥" if score >= 50 else "WEAK ⚠️" if score >= 35 else "VERY WEAK ❄️")
         names = ", ".join(hits)
-        tag = ("MULTI_INDICATOR_BULLISH_DIVERGENCE" if diverging
-               else f"CMF_DIP_RISE cmf={cmf[i]:.3f} low={cmf_depth:.3f}")
+        if sel_mode:
+            tag = sel_tag
+        elif diverging:
+            tag = "MULTI_INDICATOR_BULLISH_DIVERGENCE"
+        elif stoch_mode:
+            tag = (f"STOCH_20_CROSS prev_k={stk[i - 1]:.1f} prev_d={std[i - 1]:.1f} "
+                   f"k={stk[i]:.1f} cmf={cmf[i - 1]:.3f}->{cmf[i]:.3f}")
+        else:
+            tag = f"CMF_DIP_RISE cmf={cmf[i]:.3f} low={cmf_depth:.3f}"
 
-        # ---- CVI + green candle filters (a rejection does not use up the dip) ----
-        why = []
-        if not cvi_min < cvi[i] < cvi_max:       # also rejects NaN (warm-up)
-            why.append("no CVI yet" if np.isnan(cvi[i]) else
-                       f"CVI={cvi[i]:.2f} at/below min {cvi_min}" if cvi[i] <= cvi_min else
-                       f"CVI={cvi[i]:.2f} at/above max {cvi_max}")
-        if require_green and not C[i] > O[i]:
-            why.append("candle not green")
-        if why:
+        # ---- CVI filter (cmf and divergence modes only) ----
+        if not (stoch_mode or sel_mode) and not cvi_min < cvi[i] < cvi_max:
+            why = ("no CVI yet" if np.isnan(cvi[i]) else
+                   f"at/below min {cvi_min}" if cvi[i] <= cvi_min else
+                   f"at/above max {cvi_max}")
             if first_day is None or ts >= first_day:
-                put(i, reject_reason=(f"REJECTED {'; '.join(why)} "
+                put(i, reject_reason=(f"REJECTED CVI={cvi[i]:.2f} ({why}) "
                                       f"| {tag} | div_score={score:.1f}"))
                 rejected.append(i)
             continue
 
         # ---- Trade accepted ----
         last_i, last_day, last_leg = i, ts.date(), leg
-        if not diverging:
-            cmf_low, cmf_used = None, x < cmf_level   # one trade per dip; already recovered = next fall is new
+        if sel_mode and is_pe:
+            arm_bar = None                            # one trade per oversold arm
+        if cmf_mode:
+            cmf_low, cmf_used = None, x < cmf_level
         if first_day is not None and ts < first_day:
             continue
 
@@ -1252,14 +1371,66 @@ def super_trend(
                 div_score=np.nan, div_score_label="", div_score_breakdown="", ob_confluence="")
         fired = fired[-1:]
 
+    # ---------------- 4. Exits ----------------
+    pe_trail_mode = sel_mode and is_pe
+    free_from = 0
+    for i in fired:
+        e = i + 1                              # enter at the next candle's open
+        if (e < free_from or e >= n or np.isnan(atr[i]) or atr[i] <= 0
+                or O[e] <= 5.0
+                or df.index[e].date() != df.index[i].date()
+                or df.index[e].time() > last_entry):
+            continue
+        entry = O[e]
+        stop = entry - stop_atr * atr[i]
+        target = np.nan if pe_trail_mode else entry + target_atr * atr[i]
+        above_slow = pe_trail_mode and not np.isnan(slow[i]) and C[i] > slow[i]
+
+        put(e, entry_price=entry, sl_price=stop, target_price=target)
+        free_from = n                          # stays open unless an exit is found
+        for j in range(e, n):
+            closed = df.index[j] + pd.Timedelta(minutes=candle_minutes) <= now
+            day_over = (df.index[j + 1].date() != df.index[j].date() if j + 1 < n
+                        else df.index[j].date() < now.date())
+            if df.index[j].time() >= square_off:
+                exit_price, why = O[j], "SQUARE_OFF"
+            elif O[j] <= stop:
+                exit_price, why = O[j], "STOP"
+            elif not pe_trail_mode and O[j] >= target:
+                exit_price, why = O[j], "TARGET"
+            elif L[j] <= stop:                 # checked before target: worst case
+                exit_price, why = stop, "STOP"
+            elif not pe_trail_mode and H[j] >= target:
+                exit_price, why = target, "TARGET"
+            elif pe_trail_mode and closed and above_slow and not np.isnan(slow[j]) and C[j] < slow[j]:
+                exit_price, why = C[j], "TRAIL"
+            elif not pe_trail_mode and closed and j - e + 1 >= max_bars:
+                exit_price, why = C[j], "TIME"
+            elif closed and day_over:
+                exit_price, why = C[j], "DAY_END"
+            else:
+                if pe_trail_mode and closed and not np.isnan(slow[j]) and C[j] > slow[j]:
+                    above_slow = True
+                continue
+            put(j, exit_sig=1, exit_price=exit_price, exit_reason=why)
+            free_from = j + 1
+            break
+
     if verbose:
-        print(f"{symbol}: {n} candles, {len(fired)} signals, "
-              f"{len(rejected)} rejected by filters")
+        print(f"{symbol} [{opt_type or 'N/A'} | {entry_mode}]: {n} candles, {len(fired)} signals, "
+              f"{len(rejected)} rejected by CVI filter")
         for i in fired[-10:]:
             print(f"  {df.index[i]}  close={C[i]:.2f}  {df['reason'].iat[i]}")
+        done = df[df["exit_sig"] == 1]
+        if len(done):
+            pts = done["exit_price"].to_numpy() - df.loc[df["entry_price"].notna(),
+                                                         "entry_price"].to_numpy()[:len(done)]
+            print(f"  closed trades={len(pts)} win%={100 * (pts > 0).mean():.1f} "
+                  f"avg points={pts.mean():.2f} total points={pts.sum():.2f} (before costs)")
         for i in rejected:
             print(f"  {df.index[i]}  close={C[i]:.2f}  {df['reject_reason'].iat[i]}")
     return df
+
 
 
 
